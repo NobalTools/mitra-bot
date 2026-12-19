@@ -1,0 +1,3 @@
+name = "myaibot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
