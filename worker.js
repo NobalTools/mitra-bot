@@ -683,6 +683,22 @@ export default {
         return jsonRes({ ok: true, ...result });
       }
 
+      if (path === "/tts" && request.method === "POST") {
+        if (!isAuthorizedLax(request, env)) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        const body = await request.json();
+        const text = String(body.text || "").trim();
+        const voiceStyle = String(body.voice || "").trim();
+        if (!text) return jsonRes({ ok: false, error: "Empty text" }, 400);
+        const wavBytes = await synthesizeGeminiWav(env, text, voiceStyle);
+        if (!wavBytes) return jsonRes({ ok: false, error: "Gemini TTS unavailable" }, 502);
+        return new Response(wavBytes, {
+          status: 200,
+          headers: { "Content-Type": "audio/wav", "Cache-Control": "no-store" },
+        });
+      }
+
       if (path === "/github-webhook" && request.method === "POST") {
         return handleGithubWebhook(request, env);
       }
@@ -1514,20 +1530,31 @@ async function transcribeVoice(env, fileId) {
   }
 }
 
-async function sendVoiceReply(env, chatId, rawText) {
-  const speechText = cleanTextForSpeech(rawText);
-  if (!speechText || speechText.length < 2) return;
+async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
+  if (!env.GEMINI_API_KEY) return null;
+  const speechText = cleanTextForSpeech(rawText).slice(0, 750);
+  if (!speechText || speechText.length < 2) return null;
+  const vs = String(voiceStyle || "").toLowerCase();
+  const voiceName = vs.includes("kore")
+    ? "Kore"
+    : vs.includes("charon")
+    ? "Charon"
+    : env.GEMINI_VOICE || "Puck";
 
-  await sendAction(env, chatId, "record_voice");
-  let audioBytes = null;
-  let mimeType = "audio/wav";
-  let fileName = "mitra.wav";
+  const models = [
+    { id: "gemini-2.5-flash-preview-tts", newSchema: false },
+    { id: "gemini-3.8-flash-lite-tts", newSchema: false },
+    { id: "gemini-3.8-flash-lite-tts", newSchema: true },
+    { id: "gemini-3.8-flash-tts", newSchema: false },
+  ];
 
-  if (env.GEMINI_API_KEY) {
+  for (const m of models) {
     try {
-      const voiceName = env.GEMINI_VOICE || "Puck";
+      const voiceConfig = m.newSchema
+        ? { voice: voiceName }
+        : { prebuiltVoiceConfig: { voiceName } };
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1543,25 +1570,43 @@ async function sendVoiceReply(env, chatId, rawText) {
             ],
             generationConfig: {
               responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: { prebuiltVoiceConfig: { voiceName } },
-              },
+              speechConfig: { voiceConfig },
             },
           }),
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(18000),
         }
       );
-      if (res.ok) {
-        const data = await res.json();
-        const b64 = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (b64) {
-          audioBytes = pcmToWav(base64ToUint8Array(b64), 24000);
-        }
-      }
+      if (!res.ok) continue;
+      const data = await res.json();
+      const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const b64 = inline?.data;
+      if (!b64) continue;
+      const bytes = base64ToUint8Array(b64);
+      const isRiff =
+        bytes.length > 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46;
+      if (isRiff) return bytes;
+      const rateMatch = String(inline?.mimeType || "").match(/rate=(\d+)/);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      return pcmToWav(bytes, sampleRate);
     } catch {
-      // fall through
+      // try next model
     }
   }
+  return null;
+}
+
+async function sendVoiceReply(env, chatId, rawText) {
+  const speechText = cleanTextForSpeech(rawText);
+  if (!speechText || speechText.length < 2) return;
+
+  await sendAction(env, chatId, "record_voice");
+  let audioBytes = await synthesizeGeminiWav(env, rawText, env.GEMINI_VOICE || "Puck");
+  let mimeType = "audio/wav";
+  let fileName = "mitra.wav";
 
   if (!audioBytes) {
     try {
