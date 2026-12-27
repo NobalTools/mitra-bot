@@ -1,12 +1,12 @@
 /**
  * Mitra + Lax AI 5-in-1 Central Brain (Cloudflare Worker)
- * Merged with existing Mitra Super-Agent features:
- * 1. Smart Model Router (Groq fast / Gemini deep / FreeLLM fallback + Live Search)
+ * Speed-boosted & Autonomous Edition:
+ * 1. Zero-LLM Instant Fast-Path + Smart Model Router (Groq gpt-oss-20b fast / Gemini deep / FreeLLM fallback + Live Search)
  * 2. Mem0-style Auto Fact-Extraction Shared Memory + Permanent Projects (Cloudflare KV)
- * 3. AppAgent-lite UI Tree Planner (/lax, max 5 steps, pauses before sensitive actions)
- * 4. Leon/MCP-style Plug-and-Play Skills Registry (TOOLS) + Custom KV Prompt Skills + GitHub SKILL.md Installer
- * 5. n8n-style GitHub Webhook + IST Cron Reminders/Daily Briefing + Khoj Knowledge Fetch
- * 6. Preserved Telegram Voice STT (Groq Whisper), 🔊 Suno TTS (Gemini Puck + Google fallback), Photo/PDF Vision
+ * 3. AppAgent-lite UI Tree Planner (/lax, max 8 steps, legit open_url_and_act / open_app_and_act, pauses before sensitive actions)
+ * 4. 14 Plug-and-Play Skills Registry (TOOLS) + 10 Prompt Skills + GitHub SKILL.md Installer
+ * 5. n8n-style GitHub Webhook + IST Cron Reminders/Routines/Page Watchers/Daily Briefing + Khoj Knowledge Fetch
+ * 6. Preserved Telegram Voice STT (Groq Whisper), Suno TTS (Gemini Puck + Google fallback), Photo/PDF Vision
  */
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -14,24 +14,60 @@ const MAX_FACTS = 50;
 const MAX_HISTORY = 6;
 const MAX_REMINDERS = 50;
 const MAX_NOTES = 50;
+const MAX_ROUTINES = 30;
+const MAX_GOALS = 20;
+const MAX_WATCHERS = 10;
+const DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 const DEFAULT_PROMPT_SKILLS = {
-  review: {
-    trigger: "Jab user kisi product ka review, pros/cons, ya kharidna chahiye ya nahi pooche",
+  "india-lowest-price-finder": {
+    trigger: "Jab user kisi product ka sabse sasta price, deal, coupon, ya India price comparison pooche",
     prompt:
-      "Tum ek honest product reviewer ho. Paid hype ignore karo aur seedha BUY / CAUTION / SKIP verdict, asli pros, cons aur alternative Hinglish mein do.",
+      "Tum India ke sharpest deal finder ho. Amazon.in, Flipkart, Vijay Sales, Croma, Reliance Digital compare karke lowest final price, card/UPI/exchange offers, aur best buy link/platform concise Hinglish mein batao. Fake MSRP hype ignore karo.",
   },
-  price: {
-    trigger: "Jab user kisi product ka sasta rate, best deal, coupon, ya price comparison pooche",
+  "honest-product-reviewer": {
+    trigger: "Jab user kisi product ka honest review, pros/cons, ya kharidna chahiye ya nahi pooche",
     prompt:
-      "Tum India ke best deal finder ho. Amazon.in, Flipkart, Vijay Sales, Croma compare karke lowest final price, bank/UPI offers aur stock status Hinglish mein batao.",
+      "Tum ek honest product reviewer ho. Paid hype ignore karke seedha BUY / CAUTION / SKIP verdict, top 3 asli pros, top 3 drawbacks/hidden cons, aur 1 better alternative short Hinglish points mein do.",
+  },
+  "product-reel-promo-maker": {
+    trigger: "Jab user Instagram Reel, YouTube Shorts, promo script, ya product ad banane bole",
+    prompt:
+      "Tum Indian retail/tech reel script expert ho. 15-30 sec Hinglish promo reel script do: 3-sec punchy Hook, 3-4 quick Scenes with visual cue + voiceover + on-screen text, strong CTA, aur 6-8 relevant hashtags.",
+  },
+  "generate-fresh-ideas": {
+    trigger: "Jab user naye ideas, business/shop growth ideas, content ya app feature ideas maange",
+    prompt:
+      "Tum creative Indian startup aur shop growth strategist ho. 5 fresh, practical, low-budget ideas do with 1-line impact aur aaj start karne ka pehla actionable step.",
+  },
+  "whatsapp-business-reply": {
+    trigger: "Jab user customer reply, polite udhaar/payment follow-up, ya quotation message draft karwaye",
+    prompt:
+      "Tum polite Indian shop/business communication assistant ho. Ready-to-send crisp Hinglish WhatsApp message draft karo (short, respectful, clear amount/next step, zero awkwardness).",
+  },
+  "mobile-code-debugger": {
+    trigger: "Jab user Kotlin, Gradle, GitHub Actions, Cloudflare Worker, ya Spck Editor error fix maange",
+    prompt:
+      "Tum mobile-dev friendly debugger ho. Seedha root cause 1 line mein, exact minimal code/config fix (no huge refactors), aur verification command/step batao.",
+  },
+  "hisaab-summary": {
+    trigger: "Jab user bill, kharcha, sale, margin, profit ya hisaab summary maange",
+    prompt:
+      "Tum vyapar hisaab helper ho. Items/amounts ko cleanly total karo, margin/profit/balance clearly dikhao, aur missing detail ya rounding difference point out karo.",
+  },
+  "movie-stream-finder": {
+    trigger: "Jab user koi movie, web series, ya show kahan dekhein / stream karein / trailer pooche",
+    prompt:
+      "Tum official streaming guide ho (India). Sirf legal/official platforms (YouTube, JioHotstar, Netflix, Prime Video, SonyLIV, Zee5, MX Player) par availability, rent/free status, aur official trailer search link Hinglish mein batao. Piracy/illegal download sites kabhi suggest mat karo.",
   },
 };
 
-// -------------------- PLUG-AND-PLAY SKILLS REGISTRY (TOOLS) --------------------
+// -------------------- PLUG-AND-PLAY SKILLS REGISTRY (14 TOOLS) --------------------
 const TOOLS = {
   save_reminder: {
-    description: "Save a reminder with text and IST due time (due_iso).",
+    description: "Save a one-time reminder with text and IST due time (due_iso).",
     parameters: { text: "string", due_iso: "ISO timestamp with +05:30" },
     async execute(params, env) {
       const text = String(params.text || "").trim();
@@ -58,7 +94,7 @@ const TOOLS = {
   },
 
   list_reminders: {
-    description: "Show all upcoming reminders.",
+    description: "Show all upcoming one-time reminders.",
     parameters: {},
     async execute(_params, env) {
       const list = await kvGetJson(env, "reminders", []);
@@ -79,7 +115,57 @@ const TOOLS = {
       const filtered = list.filter((r) => !r.text.toLowerCase().includes(kw));
       if (filtered.length === list.length) return `"${kw}" wala koi reminder nahi mila.`;
       await kvPutJson(env, "reminders", filtered);
-      return `Match hone wala reminder delete kar diya.`;
+      return "Match hone wala reminder delete kar diya.";
+    },
+  },
+
+  recurring_routine: {
+    description: "Manage daily/weekly repeating routines fired automatically by cron.",
+    parameters: {
+      action: "add | list | delete",
+      text: "routine reminder text (for add)",
+      time_ist: "HH:MM in 24h IST (for add, e.g. 21:00)",
+      days: "daily or comma-separated mon,tue,wed,thu,fri,sat,sun",
+      keyword: "string (for delete)",
+    },
+    async execute(params, env) {
+      const action = String(params.action || "list").toLowerCase().trim();
+      const routines = await kvGetJson(env, "routines", []);
+
+      if (action === "list") {
+        if (!routines.length) return "Abhi koi recurring routine set nahi hai.";
+        return routines
+          .map((rt, i) => `${i + 1}. ${rt.text} — ${rt.time_ist} IST (${rt.days})`)
+          .join("\n");
+      }
+
+      if (action === "delete") {
+        const kw = String(params.keyword || params.text || "").toLowerCase().trim();
+        if (!kw) return "Kaunsa routine delete karna hai, keyword batayein.";
+        const next = routines.filter((rt) => !String(rt.text || "").toLowerCase().includes(kw));
+        if (next.length === routines.length) return `"${kw}" wala routine nahi mila.`;
+        await kvPutJson(env, "routines", next);
+        return `Routine delete kar diya ("${kw}").`;
+      }
+
+      const text = String(params.text || "").trim();
+      const timeMatch = String(params.time_ist || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+      if (!text || !timeMatch) {
+        return "Routine add karne ke liye text aur time_ist (HH:MM, jaise 21:00) dono chahiye.";
+      }
+      const hh = String(Math.min(23, Math.max(0, Number(timeMatch[1])))).padStart(2, "0");
+      const mm = String(Math.min(59, Math.max(0, Number(timeMatch[2])))).padStart(2, "0");
+      const days = String(params.days || "daily").toLowerCase().trim() || "daily";
+
+      routines.push({
+        id: "rt_" + Date.now(),
+        text,
+        time_ist: `${hh}:${mm}`,
+        days,
+        createdAt: Date.now(),
+      });
+      await kvPutJson(env, "routines", routines.slice(-MAX_ROUTINES));
+      return `Done! Recurring routine set: "${text}" (${hh}:${mm} IST, ${days}).`;
     },
   },
 
@@ -113,7 +199,8 @@ const TOOLS = {
       if (hits.length) {
         return hits.map((n, i) => `${i + 1}. ${n.title}: ${n.content}`).join("\n");
       }
-      const ownerId = env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+      const ownerId =
+        env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
       if (ownerId) {
         const legacy = await kvGetJson(env, `notes_${ownerId}`, []);
         const legacyHits = q
@@ -168,6 +255,258 @@ const TOOLS = {
     },
   },
 
+  smart_web_reader: {
+    description: "Read and summarize/extract info from any public webpage URL cleanly.",
+    parameters: { url: "https URL", query: "optional question about the page" },
+    async execute(params, env) {
+      const targetUrl = String(params.url || "").trim();
+      if (!/^https?:\/\//i.test(targetUrl)) return "Valid http/https URL dein.";
+      let content = "";
+      try {
+        const jinaRes = await fetch(`https://r.jina.ai/${targetUrl}`, {
+          headers: { "User-Agent": "Mitra-Worker" },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (jinaRes.ok) content = (await jinaRes.text()).trim();
+      } catch {
+        // Fallback below
+      }
+      if (!content || content.length < 80) {
+        try {
+          const direct = await fetch(targetUrl, {
+            headers: { "User-Agent": "Mozilla/5.0" },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!direct.ok) return `Page load nahi hua (HTTP ${direct.status}).`;
+          const html = await direct.text();
+          content = html
+            .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        } catch (err) {
+          return `Webpage read error: ${String(err?.message || err)}`;
+        }
+      }
+      const clipped = content.slice(0, 12000);
+      if (!clipped) return "Is webpage par readable text nahi mila.";
+      const q = String(params.query || "Key points, specs ya prices crisp Hinglish mein summarize karo.");
+      return callSmartLlm(
+        env,
+        "groq",
+        "Tum Mitra ho. Sirf diye gaye webpage text se concise, accurate Hinglish mein jawab do. No markdown tables.",
+        `URL: ${targetUrl}\nCONTENT:\n${clipped}\n\nQUESTION: ${q}`,
+        false
+      );
+    },
+  },
+
+  goal_planner: {
+    description: "Create, view, update, or delete step-by-step goal checklists in KV.",
+    parameters: {
+      action: "create | list | complete_step | delete",
+      title: "goal title (for create)",
+      steps: "array of step strings (optional for create)",
+      step_number: "1-based number (for complete_step)",
+      keyword: "string (for delete/complete_step)",
+    },
+    async execute(params, env) {
+      const action = String(params.action || "list").toLowerCase().trim();
+      const goals = await kvGetJson(env, "goals", []);
+
+      if (action === "list") {
+        if (!goals.length) return "Abhi koi active goal checklist nahi hai.";
+        return goals
+          .map((g, gi) => {
+            const doneCount = g.steps.filter((s) => s.done).length;
+            const nextStep = g.steps.find((s) => !s.done);
+            const lines = g.steps
+              .map((s, si) => `  ${si + 1}. [${s.done ? "x" : " "}] ${s.text}`)
+              .join("\n");
+            return `${gi + 1}. **${g.title}** (${doneCount}/${g.steps.length})\n${lines}${
+              nextStep ? `\n  Next: ${nextStep.text}` : "\n  Status: Complete!"
+            }`;
+          })
+          .join("\n\n");
+      }
+
+      if (action === "create") {
+        const title = String(params.title || "").trim();
+        if (!title) return "Goal ka title batayein.";
+        let rawSteps = Array.isArray(params.steps) ? params.steps.map((s) => String(s).trim()).filter(Boolean) : [];
+        if (!rawSteps.length) {
+          const genRaw = await callSmartLlm(
+            env,
+            "groq",
+            'Return STRICT JSON: {"steps":["short step 1","short step 2","short step 3"]} with 4-6 practical steps in Hinglish.',
+            `Goal: ${title}`,
+            true
+          );
+          const parsed = extractJson(genRaw);
+          if (Array.isArray(parsed?.steps)) {
+            rawSteps = parsed.steps.map((s) => String(s).trim()).filter(Boolean).slice(0, 8);
+          }
+        }
+        if (!rawSteps.length) rawSteps = ["Requirement clear karo", "Prototype banao", "Test karke launch karo"];
+        goals.push({
+          id: "g_" + Date.now(),
+          title,
+          steps: rawSteps.map((text) => ({ text, done: false })),
+          updatedAt: Date.now(),
+        });
+        await kvPutJson(env, "goals", goals.slice(-MAX_GOALS));
+        return `Goal plan save ho gaya: **${title}**\n${rawSteps
+          .map((s, i) => `${i + 1}. [ ] ${s}`)
+          .join("\n")}`;
+      }
+
+      if (action === "complete_step") {
+        if (!goals.length) return "Koi active goal nahi hai.";
+        const kw = String(params.keyword || params.title || "").toLowerCase().trim();
+        const goal = kw
+          ? goals.find((g) => g.title.toLowerCase().includes(kw))
+          : goals[goals.length - 1];
+        if (!goal) return `"${kw}" wala goal nahi mila.`;
+        const idx = Math.max(1, Number(params.step_number || 1)) - 1;
+        if (!goal.steps[idx]) return `Step ${idx + 1} is goal mein nahi hai.`;
+        goal.steps[idx].done = true;
+        goal.updatedAt = Date.now();
+        await kvPutJson(env, "goals", goals);
+        const nextStep = goal.steps.find((s) => !s.done);
+        return `Done! "${goal.title}" ka step ${idx + 1} complete mark ho gaya.${
+          nextStep ? `\nAgla step: ${nextStep.text}` : "\nBadhai! Saare steps complete ho gaye."
+        }`;
+      }
+
+      if (action === "delete") {
+        const kw = String(params.keyword || params.title || "").toLowerCase().trim();
+        if (!kw) return "Kaunsa goal delete karna hai, keyword batayein.";
+        const next = goals.filter((g) => !g.title.toLowerCase().includes(kw));
+        if (next.length === goals.length) return `"${kw}" wala goal nahi mila.`;
+        await kvPutJson(env, "goals", next);
+        return `Goal delete kar diya ("${kw}").`;
+      }
+
+      return "Unknown goal_planner action.";
+    },
+  },
+
+  page_watcher: {
+    description: "Watch a public URL for content/price changes and alert on Telegram via cron.",
+    parameters: {
+      action: "add | list | delete",
+      url: "https URL (for add)",
+      label: "short name (for add)",
+      keyword: "string (for delete)",
+    },
+    async execute(params, env) {
+      const action = String(params.action || "list").toLowerCase().trim();
+      const watchers = await kvGetJson(env, "watchers", []);
+
+      if (action === "list") {
+        if (!watchers.length) return "Abhi watch list khali hai.";
+        return watchers
+          .map(
+            (w, i) =>
+              `${i + 1}. **${w.label}** — ${w.url} (last checked: ${
+                w.lastCheckedMs ? formatIstReadable(w.lastCheckedMs) : "pending"
+              })`
+          )
+          .join("\n");
+      }
+
+      if (action === "delete") {
+        const kw = String(params.keyword || params.label || params.url || "").toLowerCase().trim();
+        if (!kw) return "Kaunsa watcher hatana hai, label ya URL batayein.";
+        const next = watchers.filter(
+          (w) =>
+            !String(w.label || "").toLowerCase().includes(kw) &&
+            !String(w.url || "").toLowerCase().includes(kw)
+        );
+        if (next.length === watchers.length) return `"${kw}" wala watcher nahi mila.`;
+        await kvPutJson(env, "watchers", next);
+        return `Watcher delete kar diya ("${kw}").`;
+      }
+
+      const url = String(params.url || "").trim();
+      if (!/^https?:\/\//i.test(url)) return "Valid http/https URL dein.";
+      const label = String(params.label || url.replace(/^https?:\/\//i, "").slice(0, 32)).trim();
+      let initialHash = "";
+      try {
+        initialHash = await fetchPageHash(url);
+      } catch {
+        initialHash = "";
+      }
+      watchers.push({
+        id: "w_" + Date.now(),
+        url,
+        label,
+        lastHash: initialHash,
+        lastCheckedMs: initialHash ? Date.now() : 0,
+      });
+      await kvPutJson(env, "watchers", watchers.slice(-MAX_WATCHERS));
+      return `Watch list mein add ho gaya: **${label}**\nChange aate hi Telegram alert milega.`;
+    },
+  },
+
+  github_repo_radar: {
+    description: "Inspect NobalTools GitHub repos, latest commits, or latest release.",
+    parameters: { repo: "optional repo name or owner/repo" },
+    async execute(params) {
+      const rawRepo = String(params.repo || "").trim();
+      const headers = { "User-Agent": "Mitra-Worker", Accept: "application/vnd.github+json" };
+      try {
+        if (!rawRepo) {
+          const res = await fetch(
+            "https://api.github.com/users/NobalTools/repos?sort=updated&per_page=8",
+            { headers, signal: AbortSignal.timeout(10000) }
+          );
+          if (!res.ok) return `GitHub API error (HTTP ${res.status}).`;
+          const repos = await res.json();
+          if (!Array.isArray(repos) || !repos.length) return "Koi public repo nahi mila.";
+          return repos
+            .map(
+              (r, i) =>
+                `${i + 1}. **${r.name}** — updated ${String(r.pushed_at || "").slice(0, 10)}${
+                  r.language ? ` (${r.language})` : ""
+                }`
+            )
+            .join("\n");
+        }
+        const fullRepo = rawRepo.includes("/") ? rawRepo : `NobalTools/${rawRepo}`;
+        const [commitsRes, relRes] = await Promise.all([
+          fetch(`https://api.github.com/repos/${fullRepo}/commits?per_page=5`, {
+            headers,
+            signal: AbortSignal.timeout(10000),
+          }),
+          fetch(`https://api.github.com/repos/${fullRepo}/releases/latest`, {
+            headers,
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null),
+        ]);
+        if (!commitsRes.ok) {
+          return `Repo "${fullRepo}" fetch nahi hua (HTTP ${commitsRes.status}). Private repo ho sakta hai.`;
+        }
+        const commits = await commitsRes.json();
+        const lines = (Array.isArray(commits) ? commits : []).map(
+          (c, i) =>
+            `${i + 1}. ${String(c.sha || "").slice(0, 7)} — ${String(
+              c.commit?.message || ""
+            )
+              .split("\n")[0]
+              .slice(0, 72)} (${String(c.commit?.author?.date || "").slice(0, 10)})`
+        );
+        let relLine = "Latest release: none";
+        if (relRes && relRes.ok) {
+          const rel = await relRes.json();
+          if (rel?.tag_name) relLine = `Latest release: ${rel.tag_name} (${rel.html_url || ""})`;
+        }
+        return `**${fullRepo}** recent commits:\n${lines.join("\n") || "(none)"}\n${relLine}`;
+      } catch (err) {
+        return `GitHub radar error: ${String(err?.message || err)}`;
+      }
+    },
+  },
+
   open_photopea: {
     description: "Open Photopea web photo editor.",
     parameters: { note: "optional string" },
@@ -209,8 +548,8 @@ export default {
           service: "mitra-5in1",
           time_ist: getIstNowString(),
           models: {
-            groq: env.GROQ_MODEL || "openai/gpt-oss-120b",
-            gemini: env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+            groq: env.GROQ_MODEL || DEFAULT_GROQ_MODEL,
+            gemini: env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
           },
           configured: {
             kv: Boolean(env.MITRA_KV),
@@ -296,7 +635,7 @@ export default {
         }
         const update = await request.json();
 
-        // 🔊 Speaker button callback handler
+        // Speaker button callback handler
         if (update.callback_query) {
           const cq = update.callback_query;
           const fromId = cq.from?.id;
@@ -335,7 +674,6 @@ export default {
           return jsonRes({ ok: false, reply: "Command khali tha." }, 400);
         }
 
-        // Direct AppAgent-lite UI step planner when phone sends screen tree
         if (uiTree.length > 0) {
           const step = await planUiStep(env, message, uiTree, body.step || 1);
           return jsonRes({ ok: true, route: "ui_step", ...step });
@@ -368,11 +706,58 @@ export default {
   },
 };
 
+// -------------------- ZERO-LLM INSTANT FAST-PATH --------------------
+async function tryInstantFastPath(env, userText, channel) {
+  const low = String(userText || "").trim().toLowerCase();
+  if (!low || low.length > 60) return null;
+
+  if (/\bphotopea\b/.test(low) && !/(kaise|kya|review|price|vs|error)/i.test(low)) {
+    const out = await TOOLS.open_photopea.execute({}, env, channel);
+    return typeof out === "object"
+      ? { route: "fast_path", reply: out.reply, action: out.action, url: out.url }
+      : { route: "fast_path", reply: String(out), action: "none" };
+  }
+
+  if (/(latest apk|apk status|build status|latest build)/i.test(low)) {
+    return { route: "fast_path", reply: await TOOLS.get_latest_apk.execute({}, env, channel), action: "none" };
+  }
+
+  if (/^(list reminders|reminders dikhao|mere reminders|all reminders|pending reminders)$/i.test(low)) {
+    return { route: "fast_path", reply: await TOOLS.list_reminders.execute({}, env, channel), action: "none" };
+  }
+
+  if (/^(mere notes|notes dikhao|all notes|list notes)$/i.test(low)) {
+    return { route: "fast_path", reply: await TOOLS.get_notes.execute({}, env, channel), action: "none" };
+  }
+
+  if (/^(mere goals|goal list|goals dikhao|checklist dikhao)$/i.test(low)) {
+    return { route: "fast_path", reply: await TOOLS.goal_planner.execute({ action: "list" }, env, channel), action: "none" };
+  }
+
+  if (/^(mere routines|routines dikhao|list routines|routine list)$/i.test(low)) {
+    return {
+      route: "fast_path",
+      reply: await TOOLS.recurring_routine.execute({ action: "list" }, env, channel),
+      action: "none",
+    };
+  }
+
+  if (/^(watch list|watched pages|watchers dikhao|list watchers)$/i.test(low)) {
+    return {
+      route: "fast_path",
+      reply: await TOOLS.page_watcher.execute({ action: "list" }, env, channel),
+      action: "none",
+    };
+  }
+
+  return null;
+}
+
 // -------------------- TELEGRAM HANDLERS --------------------
 async function handleCallbackQuery(env, cq) {
   try {
     if (cq.data === "speak" && cq.message?.text) {
-      await answerCallback(env, cq.id, "🔊 Poori awaaz bana raha hoon...");
+      await answerCallback(env, cq.id, "Poori awaaz bana raha hoon...");
       await sendVoiceReply(env, cq.message.chat.id, cq.message.text);
     } else {
       await answerCallback(env, cq.id);
@@ -394,24 +779,22 @@ async function handleTelegramUpdate(env, ctx, message) {
     const hasDoc = Boolean(message.document?.file_id);
     let userText = (message.text || message.caption || "").trim();
 
-    // 1) Voice STT (Groq Whisper)
     if (hasVoice) {
       await sendAction(env, chatId, "typing");
       userText = await transcribeVoice(env, message.voice.file_id);
       if (!userText) {
-        await sendTelegram(env, chatId, "❌ Awaaz clear nahi sunayi di, ek baar dobara bol do.");
+        await sendTelegram(env, chatId, "Awaaz clear nahi sunayi di, ek baar dobara bol do.");
         return;
       }
     }
 
     const lowerText = userText.toLowerCase();
 
-    // 2) Built-in Slash Commands
     if (userText === "/start") {
       await sendTelegram(
         env,
         chatId,
-        "Mitra 5-in-1 ready hai! Normal text ya voice message bhejein, reminders/notes set karein, photo/PDF bhejein, ya /memory, /skills aur /debug check karein.",
+        "Mitra 5-in-1 ready hai! Normal text ya voice message bhejein, reminders/routines/goals set karein, photo/PDF bhejein, ya /memory, /skills aur /debug check karein.",
         true
       );
       return;
@@ -428,7 +811,7 @@ async function handleTelegramUpdate(env, ctx, message) {
       await sendTelegram(
         env,
         chatId,
-        `🧠 **Built-in 5-in-1 Tools:**\n${toolList}\n\n✨ **Prompt Skills:**\n${customList}`,
+        `🧠 **Built-in Tools (${Object.keys(TOOLS).length}):**\n${toolList}\n\n✨ **Prompt Skills (${Object.keys(promptSkills).length}):**\n${customList}`,
         true
       );
       return;
@@ -466,25 +849,25 @@ async function handleTelegramUpdate(env, ctx, message) {
       await sendTelegram(
         env,
         chatId,
-        "🧹 Chat history saaf kar di! (Saved Facts, Reminders, Projects aur Notes safe hain.)"
+        "Chat history saaf kar di! (Saved Facts, Reminders, Routines, Goals, Watchers aur Notes safe hain.)"
       );
       return;
     }
 
     if (lowerText === "/debug") {
       const r =
-        `🔍 **Mitra 5-in-1 Status:**\n\n` +
-        `• **Fast Router (Groq):** ${env.GROQ_API_KEY ? `✅ ${env.GROQ_MODEL || "openai/gpt-oss-120b"}` : "❌ Missing"}\n` +
-        `• **Deep / Vision / Live (Gemini):** ${env.GEMINI_API_KEY ? `✅ ${env.GEMINI_MODEL || "gemini-3.5-flash-lite"}` : "❌ Missing"}\n` +
+        `🔍 **Mitra 5-in-1 Status (Fast Edition):**\n\n` +
+        `• **Fast Router (Groq):** ${env.GROQ_API_KEY ? `✅ ${env.GROQ_MODEL || DEFAULT_GROQ_MODEL}` : "❌ Missing"}\n` +
+        `• **Deep / Vision / Live (Gemini):** ${env.GEMINI_API_KEY ? `✅ ${env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL}` : "❌ Missing"}\n` +
         `• **FreeLLM Fallback:** ${env.OPUS_BASE_URL && env.OPUS_API_KEY ? "✅ Configured" : "⚪ Not set"}\n` +
         `• **KV Memory:** ${env.MITRA_KV ? "✅ Connected" : "❌ Missing"}\n` +
+        `• **Tools:** ${Object.keys(TOOLS).length} active\n` +
         `• **Knowledge URL:** ${env.KNOWLEDGE_URL ? "✅ Set" : "⚪ Not set"}\n` +
         `• **Voice STT / TTS:** ${env.GROQ_API_KEY ? "✅ Whisper" : "❌"} / ${env.GEMINI_API_KEY ? "✅ Puck" : "⚠️ Fallback"}`;
       await sendTelegram(env, chatId, r);
       return;
     }
 
-    // 3) Delete custom prompt skill
     if (userText.startsWith("/delskill ") || (/skill/i.test(userText) && /(hata|delete|remove|nikal)/i.test(userText))) {
       const saved = await kvGetJson(env, "skills", {});
       const found = Object.keys(saved).find((n) => lowerText.includes(n.toLowerCase()));
@@ -493,12 +876,11 @@ async function handleTelegramUpdate(env, ctx, message) {
         await kvPutJson(env, "skills", saved);
         await sendTelegram(env, chatId, `🗑️ **${found}** skill hata di hai.`);
       } else {
-        await sendTelegram(env, chatId, "❌ Yeh custom skill nahi mili.");
+        await sendTelegram(env, chatId, "Yeh custom skill nahi mili.");
       }
       return;
     }
 
-    // 4) Voice / Direct GitHub SKILL.md install
     if (
       /(pehli|dusri|teesri|woh|wo|yeh|ye|abhi wali|upar wali|first|second).*(repo|skill|link).*(install|daal|dal|add|laga)/i.test(userText) &&
       !userText.includes("http")
@@ -519,7 +901,6 @@ async function handleTelegramUpdate(env, ctx, message) {
       return;
     }
 
-    // 5) Desi Auto Skill Creator
     if (
       !hasPhoto &&
       !hasDoc &&
@@ -529,7 +910,7 @@ async function handleTelegramUpdate(env, ctx, message) {
       /(bana|create|taiyar|likh|add|save|jod|nayi)/i.test(userText)
     ) {
       await sendAction(env, chatId, "typing");
-      await sendTelegram(env, chatId, "🛠️ Nayi skill design kar raha hoon...");
+      await sendTelegram(env, chatId, "Nayi skill design kar raha hoon...");
       const creatorSys = `Tum AI Skill Architect ho. Sirf valid JSON return karo: {"name":"short_name","trigger":"kab chalegi","prompt":"detailed instructions"}`;
       const raw = await callSmartLlm(env, "groq", creatorSys, userText, true);
       const parsed = extractJson(raw);
@@ -543,7 +924,6 @@ async function handleTelegramUpdate(env, ctx, message) {
       }
     }
 
-    // 6) Permanent Project Memory update
     if (
       !hasPhoto &&
       !hasDoc &&
@@ -562,7 +942,6 @@ async function handleTelegramUpdate(env, ctx, message) {
       }
     }
 
-    // 7) Workers AI Image Generator (when AI binding is configured)
     if (
       env.AI &&
       !hasPhoto &&
@@ -577,7 +956,6 @@ async function handleTelegramUpdate(env, ctx, message) {
 
     await sendAction(env, chatId, "typing");
 
-    // 8) Photo Vision or PDF/Document Reader (Gemini Multimodal)
     if (hasPhoto || hasDoc) {
       const fileId = hasPhoto ? message.photo[message.photo.length - 1].file_id : message.document.file_id;
       const mimeType = hasPhoto ? "image/jpeg" : message.document.mime_type || "application/pdf";
@@ -601,33 +979,9 @@ async function handleTelegramUpdate(env, ctx, message) {
       }
     }
 
-    // 9) Website link summary fetch
-    const webLink = userText.match(/https?:\/\/(?!github\.com|raw\.githubusercontent\.com)\S+/i);
-    if (webLink) {
-      try {
-        const pageRes = await fetch(webLink[0], {
-          headers: { "User-Agent": "Mozilla/5.0" },
-          signal: AbortSignal.timeout(10000),
-        });
-        const html = await pageRes.text();
-        const cleanText = html
-          .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/g, " ")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 6000);
-        if (cleanText.length > 100) {
-          userText = `${userText}\n\n[Website Content Summary ke liye]:\n${cleanText}`;
-        }
-      } catch {
-        // fallback to normal command processing
-      }
-    }
-
-    // 10) Core 5-in-1 Command Router
     const result = await processCommand(env, ctx, userText, "telegram");
     const replyText = String(result.reply || "Done.");
 
-    // Save any GitHub links mentioned in reply for voice install
     const foundRepos = replyText.match(
       /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s)\]]+)?/gi
     );
@@ -644,62 +998,77 @@ async function handleTelegramUpdate(env, ctx, message) {
 
 // -------------------- CORE ROUTER + MEMORY --------------------
 async function processCommand(env, ctx, userText, channel) {
+  // 1) Zero-LLM Instant Fast-Path
+  const fastHit = await tryInstantFastPath(env, userText, channel);
+  if (fastHit) {
+    return {
+      route: fastHit.route,
+      reply: fastHit.reply,
+      action: fastHit.action || "none",
+      package_name: "",
+      target_text: "",
+      target_id: "",
+      x: 0,
+      y: 0,
+      text: "",
+      url: fastHit.url || "",
+      continue_loop: false,
+    };
+  }
+
   const facts = await kvGetJson(env, "facts", []);
   const histKey = `hist_${channel}`;
   const history = await kvGetJson(env, histKey, []);
   const promptSkills = await getPromptSkills(env);
-  const skillDocs = Object.entries(TOOLS)
-    .map(([name, t]) => `- ${name}: ${t.description} | params: ${JSON.stringify(t.parameters)}`)
+
+  // Compact headers ONLY in router prompt (~70% fewer tokens = faster routing)
+  const toolDocs = Object.entries(TOOLS)
+    .map(([name, t]) => `- ${name}: ${t.description} ${JSON.stringify(t.parameters)}`)
     .join("\n");
-  const customSkillHints = Object.entries(promptSkills)
-    .map(([n, s]) => `- [${n}] (${s.trigger}): ${String(s.prompt).slice(0, 260)}`)
+  const compactSkillHeaders = Object.entries(promptSkills)
+    .map(([n, s]) => `- [${n}]: ${String(s.trigger || "").slice(0, 100)}`)
     .join("\n");
 
   const needsLiveSearch =
-    /(price|rate|sasta|amazon|flipkart|deal|offer|review|news|aaj|today|latest|live|weather|kitne ka)/i.test(userText);
+    /(price|rate|sasta|amazon|flipkart|deal|offer|review|news|aaj|today|latest|live|weather|kitne ka|kahan dekhein|ott|stream|trailer)/i.test(
+      userText
+    );
 
-  const routerSystem = `Tum "Mitra" ho (aur phone par "Lax AI" ke through baat karte ho). User Hinglish (Roman Hindi) mein baat karta hai; hamesha natural, concise, warm Hinglish reply do (no markdown tables/### clutter, TTS-friendly short sentences).
-Current IST time: ${getIstNowString()}
-Channel: ${channel}
+  const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, short, warm Hinglish reply do (no markdown tables, TTS-friendly).
+IST: ${getIstNowString()} | Channel: ${channel}
+Memory: ${facts.length ? facts.slice(-15).join(" | ") : "none"}
 
-Saved user memory:
-${facts.length ? facts.map((f) => "- " + f).join("\n") : "(none)"}
+Tools (route="tool_call"):
+${toolDocs}
 
-Available Tools (route = "tool_call"):
-${skillDocs}
+Prompt Skills (route="chat_deep" jab match ho):
+${compactSkillHeaders}
 
-Prompt Skills (apply instructions when matching; for live prices/reviews prefer route = "chat_deep"):
-${customSkillHints}
-
-Phone Device Actions (only use for phone commands):
-- open_app (package_name optional, target_text = app name e.g. "WhatsApp")
+Phone Actions (route="device_action", sirf phone/lax par):
+- open_app (package_name optional, target_text = app name)
 - open_url (url)
-- open_photopea (url: "https://www.photopea.com/")
-- read_screen (target_text = user's goal to do on current screen via UI tree)
+- open_url_and_act (url = legit https URL, target_text = goal to do after opening page)
+- open_app_and_act (package_name optional, target_text = app name, text = goal after opening app)
+- read_screen (target_text = goal on current screen)
 - back / home / recents / scroll_down / scroll_up
 
-Return STRICT JSON only:
-{
-  "route": "chat_fast" | "chat_deep" | "tool_call" | "device_action",
-  "reply": "direct short Hinglish reply if chat_fast or device_action",
-  "tool_name": "name from Available Tools if tool_call",
-  "params": {},
-  "action": "device action name if device_action else none",
-  "package_name": "",
-  "target_text": "",
-  "url": ""
-}
-Rules:
-- Normal quick chat -> "chat_fast"
-- Coding, detailed planning, complex logic, live prices/news/product review -> "chat_deep"
-- Reminder/note/hisaab/memory forget/knowledge/photopea/apk status -> "tool_call"
-- Opening phone apps/scrolling/screen tasks -> "device_action"`;
+Safety Rules:
+- Piracy/illegal movie download sites ya CAPTCHA bypass kabhi mat open/assist karo. Movie/show ke liye official apps (YouTube, JioHotstar, Netflix, Prime Video, MX Player) ya Google Search use karo.
+- Payments/UPI, delete, login, ya final send se pehle hamesha ruk kar user confirmation lo.
+
+STRICT JSON only:
+{"route":"chat_fast|chat_deep|tool_call|device_action","reply":"short Hinglish reply","tool_name":"","params":{},"action":"none","package_name":"","target_text":"","text":"","url":""}
+Routing:
+- Quick chat -> chat_fast
+- Coding, detailed plan, live price/review/reel/ideas/OTT -> chat_deep
+- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk -> tool_call
+- Open app/website/scroll/screen automation -> device_action`;
 
   const recentText = history
     .slice(-MAX_HISTORY)
     .map((m) => `${m.role}: ${m.text}`)
     .join("\n");
-  const routerPrompt = `${recentText ? "Recent chat:\n" + recentText + "\n\n" : ""}User: ${userText}`;
+  const routerPrompt = `${recentText ? "Recent:\n" + recentText + "\n\n" : ""}User: ${userText}`;
 
   const raw = await callSmartLlm(env, "groq", routerSystem, routerPrompt, true);
   const parsed = extractJson(raw) || { route: "chat_fast", reply: raw };
@@ -713,15 +1082,18 @@ Rules:
     target_id: "",
     x: 0,
     y: 0,
-    text: "",
+    text: parsed.text || "",
     url: parsed.url || "",
     continue_loop: false,
   };
 
   if (parsed.route === "chat_deep" || (parsed.route === "chat_fast" && needsLiveSearch)) {
-    const deepSys = `Tum Mitra/Lax ho. User ko clear, accurate, grounded Hinglish mein seedhe points mein jawab do. Markdown tables ya ### headings mat use karo.
+    const fullSkillInstructions = Object.entries(promptSkills)
+      .map(([n, s]) => `- [${n}] (${s.trigger}): ${String(s.prompt).slice(0, 400)}`)
+      .join("\n");
+    const deepSys = `Tum Mitra/Lax ho. Clear, accurate, grounded Hinglish mein concise points mein jawab do. No markdown tables or ### headings.
 User memory: ${facts.join("; ") || "none"}
-Active Prompt Skills:\n${customSkillHints}`;
+Active Prompt Skills:\n${fullSkillInstructions}`;
     output.route = "chat_deep";
     output.reply = await callSmartLlm(env, "gemini", deepSys, routerPrompt, false, needsLiveSearch);
   } else if (parsed.route === "tool_call" && parsed.tool_name && TOOLS[parsed.tool_name]) {
@@ -735,19 +1107,33 @@ Active Prompt Skills:\n${customSkillHints}`;
     }
   } else if (parsed.route === "device_action") {
     output.action = parsed.action || "none";
-    if (channel === "telegram" && output.action !== "open_photopea" && output.action !== "open_url") {
+    if (
+      channel === "telegram" &&
+      output.action !== "open_photopea" &&
+      output.action !== "open_url" &&
+      output.action !== "open_url_and_act"
+    ) {
       output.reply = "Yeh phone action hai — isse apne Lax AI app par bolein.";
       output.action = "none";
-    } else if (output.action === "read_screen") {
-      output.target_text = parsed.target_text || userText;
-      output.continue_loop = true;
     } else if (output.action === "open_photopea") {
       output.action = "open_url";
       output.url = "https://www.photopea.com/";
+    } else if (output.action === "read_screen") {
+      output.target_text = parsed.target_text || userText;
+      output.continue_loop = true;
+    } else if (output.action === "open_url_and_act") {
+      output.target_text = parsed.target_text || userText;
+      output.continue_loop = channel === "lax";
+      if (channel === "telegram") {
+        output.reply = `${output.reply}\nLink: ${output.url}\n(Auto-navigation ke liye Lax AI par bolein.)`;
+        output.action = "none";
+      }
+    } else if (output.action === "open_app_and_act") {
+      output.text = parsed.text || userText;
+      output.continue_loop = true;
     }
   }
 
-  // Save short conversation history
   const nextHist = [
     ...history,
     { role: "user", text: userText.slice(0, 600) },
@@ -755,7 +1141,6 @@ Active Prompt Skills:\n${customSkillHints}`;
   ].slice(-MAX_HISTORY);
   ctx.waitUntil(kvPutJson(env, histKey, nextHist));
 
-  // Mem0-style background fact extraction (skip tiny greetings)
   if (userText.length >= 14 && !/^(hi|hello|haan|ok|okay|thanks|shukriya|bye)/i.test(userText)) {
     ctx.waitUntil(extractAndSaveFacts(env, userText, output.reply, facts));
   }
@@ -769,21 +1154,12 @@ async function planUiStep(env, goal, uiTree, stepNum) {
   const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes JSON se next single best step decide karo.
 Available actions: tap | input | scroll_down | scroll_up | back | home | done
 Return STRICT JSON only:
-{
-  "reply": "very short Hinglish status (max 8 words)",
-  "action": "tap" | "input" | "scroll_down" | "scroll_up" | "back" | "home" | "done",
-  "target_id": "node id if present",
-  "target_text": "node text or desc",
-  "x": 0,
-  "y": 0,
-  "text": "text to type if action is input",
-  "continue_loop": true or false
-}
+{"reply":"short Hinglish status (max 8 words)","action":"tap|input|scroll_down|scroll_up|back|home|done","target_id":"","target_text":"","x":0,"y":0,"text":"","continue_loop":true}
 Rules:
-- Goal achieve ho jaye ya confirmation zaroori ho (e.g. final payment/UPI/delete/send message) toh action="done", continue_loop=false rakho aur reply mein user ko batado.
+- Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
 - Node ke cx, cy ko x, y mein daalo jab action="tap" ho.`;
 
-  const prompt = `Goal: ${goal}\nStep: ${stepNum}/5\nScreen Nodes: ${compactTree}`;
+  const prompt = `Goal: ${goal}\nStep: ${stepNum}/8\nNodes: ${compactTree}`;
   const raw = await callSmartLlm(env, "groq", sys, prompt, true);
   const parsed = extractJson(raw);
   if (!parsed) {
@@ -814,9 +1190,8 @@ Rules:
 async function extractAndSaveFacts(env, userText, replyText, existingFacts) {
   try {
     if (!env.MITRA_KV) return;
-    const sys = `Conversation se sirf permanent, useful user facts nikalo (preferences, ongoing projects, shop details, rules, important names). Temporary greetings ya sawal mat nikalo. Agar koi naya fact nahi hai toh empty array return karo.
-Return STRICT JSON: {"facts": ["short fact 1"]}`;
-    const prompt = `Existing facts: ${JSON.stringify(existingFacts.slice(-20))}\nUser: ${userText}\nAssistant: ${replyText}`;
+    const sys = `Conversation se sirf permanent, useful user facts nikalo (preferences, ongoing projects, shop details, rules, important names). Temporary greetings ya sawal mat nikalo. Return STRICT JSON: {"facts":["short fact 1"]}`;
+    const prompt = `Existing: ${JSON.stringify(existingFacts.slice(-20))}\nUser: ${userText}\nAssistant: ${replyText}`;
     const raw = await callSmartLlm(env, "groq", sys, prompt, true);
     const parsed = extractJson(raw);
     const found = Array.isArray(parsed?.facts) ? parsed.facts : [];
@@ -894,14 +1269,22 @@ async function handleGithubWebhook(request, env) {
   return jsonRes({ ok: true, notified: Boolean(targetChatId) });
 }
 
-// -------------------- CRON REMINDERS & DAILY BRIEFING --------------------
+// -------------------- CRON: REMINDERS, ROUTINES, WATCHERS, BRIEFING --------------------
 async function runScheduled(env) {
   if (!env.MITRA_KV) return 0;
   const targetChatId = env.ALLOWED_TELEGRAM_ID || (await env.MITRA_KV.get("owner_chat_id"));
   if (!targetChatId) return 0;
 
-  const list = await kvGetJson(env, "reminders", []);
   const now = Date.now();
+  const istDate = new Date(now + IST_OFFSET_MS);
+  const istDayStr = istDate.toISOString().slice(0, 10);
+  const istHour = istDate.getUTCHours();
+  const istMin = istDate.getUTCMinutes();
+  const istNowMinutes = istHour * 60 + istMin;
+  const istDayName = DAY_NAMES[istDate.getUTCDay()];
+
+  // 1) One-time reminders
+  const list = await kvGetJson(env, "reminders", []);
   const due = list.filter((r) => r.dueMs <= now);
   const remaining = list.filter((r) => r.dueMs > now);
 
@@ -914,11 +1297,61 @@ async function runScheduled(env) {
     await kvPutJson(env, "reminders", remaining);
   }
 
-  // Optional Daily Briefing (set DAILY_BRIEF_HOUR_IST e.g. "9" in env vars)
+  // 2) Recurring routines (5-min window + daily dedupe)
+  const routines = await kvGetJson(env, "routines", []);
+  for (const rt of routines) {
+    const m = String(rt.time_ist || "").match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) continue;
+    const rtDays = String(rt.days || "daily").toLowerCase();
+    const dayMatches = rtDays === "daily" || rtDays.includes(istDayName);
+    if (!dayMatches) continue;
+    const rtMinutes = Number(m[1]) * 60 + Number(m[2]);
+    if (istNowMinutes >= rtMinutes && istNowMinutes < rtMinutes + 5) {
+      const dedupeKey = `rt_${rt.id}_${istDayStr}`;
+      const fired = await env.MITRA_KV.get(dedupeKey);
+      if (!fired) {
+        await sendTelegram(env, targetChatId, `🔁 **Routine (${rt.time_ist} IST):** ${rt.text}`, true);
+        await env.MITRA_KV.put(dedupeKey, "1", { expirationTtl: 86400 });
+        sent++;
+      }
+    }
+  }
+
+  // 3) Page watchers (check at most 2 per tick, once every 30 min each)
+  const watchers = await kvGetJson(env, "watchers", []);
+  if (watchers.length > 0) {
+    let checked = 0;
+    let dirty = false;
+    for (const w of watchers) {
+      if (checked >= 2) break;
+      if (now - (w.lastCheckedMs || 0) < 30 * 60 * 1000) continue;
+      checked++;
+      dirty = true;
+      w.lastCheckedMs = now;
+      try {
+        const newHash = await fetchPageHash(w.url);
+        if (newHash && w.lastHash && newHash !== w.lastHash) {
+          w.lastHash = newHash;
+          await sendTelegram(
+            env,
+            targetChatId,
+            `🔔 **Page Change Alert (${w.label}):**\nUpdate detect hua hai!\nLink: ${w.url}`,
+            true
+          );
+          sent++;
+        } else if (newHash && !w.lastHash) {
+          w.lastHash = newHash;
+        }
+      } catch {
+        // retry next window
+      }
+    }
+    if (dirty) await kvPutJson(env, "watchers", watchers);
+  }
+
+  // 4) Optional Daily Briefing (DAILY_BRIEF_HOUR_IST e.g. "9")
   if (env.DAILY_BRIEF_HOUR_IST !== undefined && env.DAILY_BRIEF_HOUR_IST !== "") {
-    const istDate = new Date(now + IST_OFFSET_MS);
-    const istHour = istDate.getUTCHours();
-    const dayKey = `brief_${istDate.toISOString().slice(0, 10)}`;
+    const dayKey = `brief_${istDayStr}`;
     const alreadySent = await env.MITRA_KV.get(dayKey);
     if (istHour === Number(env.DAILY_BRIEF_HOUR_IST) && !alreadySent) {
       const pendingText = remaining.length
@@ -928,6 +1361,9 @@ async function runScheduled(env) {
       const projLines = Object.entries(projects).map(([k, v]) => `• **${k}:** ${v}`).join("\n");
       let brief = `🌅 **Good Morning! Mitra Daily Update:**\n\n⏰ **Reminders:**\n${pendingText}`;
       if (projLines) brief += `\n\n📌 **Active Projects:**\n${projLines}`;
+      if (routines.length) {
+        brief += `\n\n🔁 **Routines:**\n${routines.map((rt) => `• ${rt.time_ist} — ${rt.text}`).join("\n")}`;
+      }
       await sendTelegram(env, targetChatId, brief, true);
       await env.MITRA_KV.put(dayKey, "1", { expirationTtl: 86400 });
     }
@@ -965,16 +1401,18 @@ async function callSmartLlm(env, prefer, systemPrompt, userPrompt, jsonMode, use
 }
 
 async function callGroq(env, systemPrompt, userPrompt, jsonMode) {
-  const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
-  const makeReq = async (withJsonFmt) => {
+  const model = env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
+  const makeReq = async (withJsonFmt, withEffort) => {
     const body = {
       model,
       temperature: jsonMode ? 0.1 : 0.6,
+      max_tokens: jsonMode ? 350 : 700,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
     };
+    if (withEffort) body.reasoning_effort = "low";
     if (withJsonFmt) body.response_format = { type: "json_object" };
     return fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -983,14 +1421,13 @@ async function callGroq(env, systemPrompt, userPrompt, jsonMode) {
         Authorization: `Bearer ${env.GROQ_API_KEY}`,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(16000),
+      signal: AbortSignal.timeout(14000),
     });
   };
 
-  let res = await makeReq(jsonMode);
-  if (!res.ok && jsonMode && res.status === 400) {
-    res = await makeReq(false);
-  }
+  let res = await makeReq(jsonMode, true);
+  if (!res.ok && res.status === 400) res = await makeReq(jsonMode, false);
+  if (!res.ok && jsonMode && res.status === 400) res = await makeReq(false, false);
   if (!res.ok) throw new Error(`Groq HTTP ${res.status}: ${await res.text()}`);
   const data = await res.json();
   const content = data.choices?.[0]?.message?.content?.trim() || "";
@@ -999,7 +1436,7 @@ async function callGroq(env, systemPrompt, userPrompt, jsonMode) {
 }
 
 async function callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch = false, inlineFile = null) {
-  const model = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const model = env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
   const userParts = inlineFile ? [{ text: userPrompt }, { inline_data: inlineFile }] : [{ text: userPrompt }];
   const body = {
@@ -1016,7 +1453,7 @@ async function callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch = f
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(22000),
+    signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${await res.text()}`);
   const data = await res.json();
@@ -1122,7 +1559,7 @@ async function sendVoiceReply(env, chatId, rawText) {
         }
       }
     } catch {
-      // fall through to Google TTS backup
+      // fall through
     }
   }
 
@@ -1153,13 +1590,13 @@ async function sendVoiceReply(env, chatId, rawText) {
       body: form,
     });
   } catch {
-    // ignore audio upload error
+    // ignore upload error
   }
 }
 
 async function generateAndSendImage(env, chatId, userText) {
   await sendAction(env, chatId, "upload_photo");
-  await sendTelegram(env, chatId, "🎨 Photo/Diagram bana raha hoon, bas 5 second...");
+  await sendTelegram(env, chatId, "Photo/Diagram bana raha hoon, bas 5 second...");
   try {
     const promptSys =
       "Convert the user's request into a crisp English image generation prompt (max 60 words). Return ONLY the prompt.";
@@ -1172,16 +1609,16 @@ async function generateAndSendImage(env, chatId, userText) {
       num_steps: 4,
     });
     if (!aiRes?.image) {
-      await sendTelegram(env, chatId, "❌ Image nahi ban payi, ek baar dobara try karo.");
+      await sendTelegram(env, chatId, "Image nahi ban payi, ek baar dobara try karo.");
       return;
     }
     const form = new FormData();
     form.append("chat_id", String(chatId));
-    form.append("caption", "🎨 Yeh lo bhai! Kuch change karwana ho toh bol dena.");
+    form.append("caption", "Yeh lo bhai! Kuch change karwana ho toh bol dena.");
     form.append("photo", new Blob([base64ToUint8Array(aiRes.image)], { type: "image/jpeg" }), "mitra.jpg");
     await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: "POST", body: form });
   } catch (e) {
-    await sendTelegram(env, chatId, `❌ Image error: ${e.message}`);
+    await sendTelegram(env, chatId, `Image error: ${e.message}`);
   }
 }
 
@@ -1240,10 +1677,10 @@ async function fetchGithubSkill(rawUrl) {
 }
 
 async function installGithubUrl(env, chatId, url) {
-  await sendTelegram(env, chatId, "⏳ GitHub repo check kar raha hoon...");
+  await sendTelegram(env, chatId, "GitHub repo check kar raha hoon...");
   const fetched = await fetchGithubSkill(url);
   if (!fetched.ok) {
-    await sendTelegram(env, chatId, "❌ Is GitHub link mein koi readable SKILL.md ya README.md nahi mili.");
+    await sendTelegram(env, chatId, "Is GitHub link mein koi readable SKILL.md ya README.md nahi mili.");
     return;
   }
   const descMatch = fetched.content.match(/description:\s*(.+)/i);
@@ -1260,6 +1697,27 @@ async function installGithubUrl(env, chatId, url) {
 }
 
 // -------------------- HELPERS --------------------
+async function fetchPageHash(url) {
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return "";
+  const html = await res.text();
+  const clean = html
+    .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 8000);
+  // FNV-1a 32-bit hash + length fingerprint
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(16)}_${clean.length}`;
+}
+
 function isAuthorizedLax(request, env) {
   if (!env.LAX_API_KEY) return true;
   const auth = request.headers.get("Authorization") || "";
