@@ -1050,7 +1050,7 @@ async function processCommand(env, ctx, userText, channel) {
       userText
     );
 
-  const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, short, warm Hinglish reply do (no markdown tables, TTS-friendly).
+  const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, short, warm Hinglish reply do (no markdown tables, TTS-friendly). Channel lax par reply hamesha ultra-short rakho (1-2 chhote Hinglish sentences, max 25 words) taaki voice turant bole.
 IST: ${getIstNowString()} | Channel: ${channel}
 Memory: ${facts.length ? facts.slice(-15).join(" | ") : "none"}
 
@@ -1532,7 +1532,7 @@ async function transcribeVoice(env, fileId) {
 
 async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
   if (!env.GEMINI_API_KEY) return null;
-  const speechText = cleanTextForSpeech(rawText).slice(0, 750);
+  const speechText = cleanTextForSpeech(rawText).slice(0, 450);
   if (!speechText || speechText.length < 2) return null;
   const vs = String(voiceStyle || "").toLowerCase();
   const voiceName = vs.includes("kore")
@@ -1541,11 +1541,27 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
     ? "Charon"
     : env.GEMINI_VOICE || "Puck";
 
+  let textHash = 2166136261;
+  for (let i = 0; i < speechText.length; i++) {
+    textHash ^= speechText.charCodeAt(i);
+    textHash = Math.imul(textHash, 16777619);
+  }
+  const cacheKey = `https://tts-cache.mitra.internal/${encodeURIComponent(voiceName)}/${(textHash >>> 0).toString(16)}_${speechText.length}`;
+  try {
+    const cached = await caches.default.match(cacheKey);
+    if (cached) {
+      const ab = await cached.arrayBuffer();
+      if (ab.byteLength > 44) return new Uint8Array(ab);
+    }
+  } catch {
+    // ignore cache read errors
+  }
+
   const models = [
-    { id: "gemini-2.5-flash-preview-tts", newSchema: false },
     { id: "gemini-3.8-flash-lite-tts", newSchema: false },
     { id: "gemini-3.8-flash-lite-tts", newSchema: true },
     { id: "gemini-3.8-flash-tts", newSchema: false },
+    { id: "gemini-2.5-flash-preview-tts", newSchema: false },
   ];
 
   for (const m of models) {
@@ -1559,21 +1575,13 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `Read the entire text below completely in a warm, natural Indian Hinglish tone like a friendly peer:\n\n${speechText}`,
-                  },
-                ],
-              },
-            ],
+            contents: [{ parts: [{ text: speechText }] }],
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: { voiceConfig },
             },
           }),
-          signal: AbortSignal.timeout(18000),
+          signal: AbortSignal.timeout(9000),
         }
       );
       if (!res.ok) continue;
@@ -1588,10 +1596,29 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
         bytes[1] === 0x49 &&
         bytes[2] === 0x46 &&
         bytes[3] === 0x46;
-      if (isRiff) return bytes;
-      const rateMatch = String(inline?.mimeType || "").match(/rate=(\d+)/);
-      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-      return pcmToWav(bytes, sampleRate);
+      const wavBytes = isRiff
+        ? bytes
+        : pcmToWav(
+            bytes,
+            (() => {
+              const rateMatch = String(inline?.mimeType || "").match(/rate=(\d+)/);
+              return rateMatch ? Number(rateMatch[1]) : 24000;
+            })()
+          );
+      try {
+        await caches.default.put(
+          cacheKey,
+          new Response(wavBytes, {
+            headers: {
+              "Content-Type": "audio/wav",
+              "Cache-Control": "public, max-age=86400",
+            },
+          })
+        );
+      } catch {
+        // ignore cache write errors
+      }
+      return wavBytes;
     } catch {
       // try next model
     }
