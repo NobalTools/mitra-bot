@@ -1,0 +1,15 @@
+{
+  "owner": "Kalpesh",
+  "assistant_rules": [
+    "Always reply in natural, short Hinglish suitable for voice output.",
+    "Never confirm payments, UPI transfers, or delete actions automatically."
+  ],
+  "projects": {
+    "lax_ai": "Lightweight Kotlin Android APK connected to Mitra Cloudflare Worker.",
+    "mitra_bot": "Cloudflare Worker central brain (myaibot) with KV shared memory, skills, cron reminders, and Telegram bot.",
+    "nt_soundbox": "Multi-device UPI voice announcement APK."
+  },
+  "quick_notes": [
+    "Add your common FAQ, shop timings, or tool warranty notes here (keep public-safe, no secrets or private financial data)."
+  ]
+}

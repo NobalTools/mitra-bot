@@ -1,125 +1,1059 @@
-const DEFAULT_SKILLS = {
+/**
+ * Mitra + Lax AI 5-in-1 Central Brain (Cloudflare Worker)
+ * Merged with existing Mitra Super-Agent features:
+ * 1. Smart Model Router (Groq fast / Gemini deep / FreeLLM fallback + Live Search)
+ * 2. Mem0-style Auto Fact-Extraction Shared Memory + Permanent Projects (Cloudflare KV)
+ * 3. AppAgent-lite UI Tree Planner (/lax, max 5 steps, pauses before sensitive actions)
+ * 4. Leon/MCP-style Plug-and-Play Skills Registry (TOOLS) + Custom KV Prompt Skills + GitHub SKILL.md Installer
+ * 5. n8n-style GitHub Webhook + IST Cron Reminders/Daily Briefing + Khoj Knowledge Fetch
+ * 6. Preserved Telegram Voice STT (Groq Whisper), 🔊 Suno TTS (Gemini Puck + Google fallback), Photo/PDF Vision
+ */
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const MAX_FACTS = 50;
+const MAX_HISTORY = 6;
+const MAX_REMINDERS = 50;
+const MAX_NOTES = 50;
+
+const DEFAULT_PROMPT_SKILLS = {
   review: {
     trigger: "Jab user kisi product ka review, pros/cons, ya kharidna chahiye ya nahi pooche",
-    prompt: "Tum ek honest product reviewer ho. Paid hype ignore karo aur seedha BUY / CAUTION / SKIP verdict, asli pros, cons aur alternative Hinglish mein do.",
+    prompt:
+      "Tum ek honest product reviewer ho. Paid hype ignore karo aur seedha BUY / CAUTION / SKIP verdict, asli pros, cons aur alternative Hinglish mein do.",
   },
   price: {
     trigger: "Jab user kisi product ka sasta rate, best deal, coupon, ya price comparison pooche",
-    prompt: "Tum India ke best deal finder ho. Amazon.in, Flipkart, Vijay Sales, Croma compare karke lowest final price, bank/UPI offers aur stock status Hinglish mein batao.",
+    prompt:
+      "Tum India ke best deal finder ho. Amazon.in, Flipkart, Vijay Sales, Croma compare karke lowest final price, bank/UPI offers aur stock status Hinglish mein batao.",
   },
 };
 
-// --- HELPERS ---
-function arrayBufferToBase64(buffer) {
-  let binary = "";
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+// -------------------- PLUG-AND-PLAY SKILLS REGISTRY (TOOLS) --------------------
+const TOOLS = {
+  save_reminder: {
+    description: "Save a reminder with text and IST due time (due_iso).",
+    parameters: { text: "string", due_iso: "ISO timestamp with +05:30" },
+    async execute(params, env) {
+      const text = String(params.text || "").trim();
+      if (!text) return "Reminder text khali hai.";
+      let dueMs = parseDueMs(params.due_iso);
+      let usedFallback = false;
+      if (!dueMs || Number.isNaN(dueMs)) {
+        dueMs = Date.now() + 60 * 60 * 1000;
+        usedFallback = true;
+      }
+      const list = await kvGetJson(env, "reminders", []);
+      list.push({
+        id: "r_" + Date.now(),
+        text,
+        dueMs,
+        createdAt: Date.now(),
+      });
+      await kvPutJson(env, "reminders", list.slice(-MAX_REMINDERS));
+      const whenIst = formatIstReadable(dueMs);
+      return usedFallback
+        ? `Time clear nahi tha, isliye 1 ghante baad (${whenIst}) ka reminder set kar diya: "${text}".`
+        : `Done! Reminder set ho gaya (${whenIst}): "${text}".`;
+    },
+  },
+
+  list_reminders: {
+    description: "Show all upcoming reminders.",
+    parameters: {},
+    async execute(_params, env) {
+      const list = await kvGetJson(env, "reminders", []);
+      if (!list.length) return "Abhi koi pending reminder nahi hai.";
+      return list
+        .sort((a, b) => a.dueMs - b.dueMs)
+        .map((r, i) => `${i + 1}. ${r.text} (${formatIstReadable(r.dueMs)})`)
+        .join("\n");
+    },
+  },
+
+  delete_reminder: {
+    description: "Delete a reminder matching a keyword.",
+    parameters: { keyword: "string" },
+    async execute(params, env) {
+      const kw = String(params.keyword || "").toLowerCase().trim();
+      const list = await kvGetJson(env, "reminders", []);
+      const filtered = list.filter((r) => !r.text.toLowerCase().includes(kw));
+      if (filtered.length === list.length) return `"${kw}" wala koi reminder nahi mila.`;
+      await kvPutJson(env, "reminders", filtered);
+      return `Match hone wala reminder delete kar diya.`;
+    },
+  },
+
+  save_note: {
+    description: "Save a personal/shop note, hisaab, or rate list item.",
+    parameters: { title: "string", content: "string" },
+    async execute(params, env) {
+      const title = String(params.title || "Note").trim();
+      const content = String(params.content || "").trim();
+      if (!content) return "Note mein kya save karna hai, woh batayein.";
+      const notes = await kvGetJson(env, "notes", []);
+      notes.push({ id: "n_" + Date.now(), title, content, updatedAt: Date.now() });
+      await kvPutJson(env, "notes", notes.slice(-MAX_NOTES));
+      return `Note save ho gaya: "${title}".`;
+    },
+  },
+
+  get_notes: {
+    description: "Search or list saved personal notes and hisaab.",
+    parameters: { query: "optional string" },
+    async execute(params, env) {
+      const q = String(params.query || "").toLowerCase().trim();
+      const notes = await kvGetJson(env, "notes", []);
+      const hits = q
+        ? notes.filter(
+            (n) =>
+              String(n.title || "").toLowerCase().includes(q) ||
+              String(n.content || "").toLowerCase().includes(q)
+          )
+        : notes.slice(-10);
+      if (hits.length) {
+        return hits.map((n, i) => `${i + 1}. ${n.title}: ${n.content}`).join("\n");
+      }
+      const ownerId = env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+      if (ownerId) {
+        const legacy = await kvGetJson(env, `notes_${ownerId}`, []);
+        const legacyHits = q
+          ? legacy.filter((s) => String(s).toLowerCase().includes(q))
+          : legacy.slice(-10);
+        if (legacyHits.length) {
+          return legacyHits.map((s, i) => `${i + 1}. ${s}`).join("\n");
+        }
+      }
+      return q ? `"${q}" par koi note nahi mila.` : "Abhi koi note saved nahi hai.";
+    },
+  },
+
+  forget_fact: {
+    description: "Forget a saved memory fact matching a keyword.",
+    parameters: { keyword: "string" },
+    async execute(params, env) {
+      const kw = String(params.keyword || "").toLowerCase().trim();
+      if (!kw) return "Kaunsa fact hatana hai, keyword batayein.";
+      const facts = await kvGetJson(env, "facts", []);
+      const next = facts.filter((f) => !f.toLowerCase().includes(kw));
+      if (next.length === facts.length) return `Memory mein "${kw}" se juda fact nahi mila.`;
+      await kvPutJson(env, "facts", next);
+      return `Memory se "${kw}" wale facts hata diye.`;
+    },
+  },
+
+  fetch_knowledge: {
+    description: "Answer from user's GitHub knowledge.json / markdown file.",
+    parameters: { query: "string" },
+    async execute(params, env) {
+      if (!env.KNOWLEDGE_URL) {
+        return "KNOWLEDGE_URL env variable set nahi hai. GitHub raw link add karein.";
+      }
+      let doc = env.MITRA_KV ? await env.MITRA_KV.get("knowledge_cache") : null;
+      if (!doc) {
+        const res = await fetch(env.KNOWLEDGE_URL, { headers: { "User-Agent": "Mitra-Worker" } });
+        if (!res.ok) return `Knowledge file load nahi hui (HTTP ${res.status}).`;
+        doc = (await res.text()).slice(0, 14000);
+        if (env.MITRA_KV) {
+          await env.MITRA_KV.put("knowledge_cache", doc, { expirationTtl: 600 });
+        }
+      }
+      const q = String(params.query || "Summarize relevant details");
+      return callSmartLlm(
+        env,
+        "groq",
+        "Tum Mitra ho. Sirf diye gaye personal knowledge data se concise Hinglish mein jawab do. Agar data mein nahi hai toh seedha bolo.",
+        `DATA:\n${doc}\n\nQUESTION: ${q}`,
+        false
+      );
+    },
+  },
+
+  open_photopea: {
+    description: "Open Photopea web photo editor.",
+    parameters: { note: "optional string" },
+    async execute(_params, _env, channel) {
+      const url = "https://www.photopea.com/";
+      if (channel === "lax") {
+        return {
+          reply: "Photopea khol raha hoon.",
+          action: "open_url",
+          url,
+        };
+      }
+      return `Photopea open karne ke liye link: ${url}`;
+    },
+  },
+
+  get_latest_apk: {
+    description: "Get the latest GitHub Actions APK build status and link.",
+    parameters: {},
+    async execute(_params, env) {
+      const info = await kvGetJson(env, "latest_apk", null);
+      if (!info) return "Abhi tak koi GitHub APK build notification receive nahi hua hai.";
+      return `Latest build (${info.repo || "repo"}): ${info.status || "unknown"}\nTime: ${formatIstReadable(info.time || Date.now())}\nLink: ${info.url || "N/A"}`;
+    },
+  },
+};
+
+// -------------------- WORKER ENTRYPOINTS --------------------
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    try {
+      if ((path === "/health" || path === "/") && request.method === "GET") {
+        const customSkills = await getPromptSkills(env);
+        return jsonRes({
+          ok: true,
+          service: "mitra-5in1",
+          time_ist: getIstNowString(),
+          models: {
+            groq: env.GROQ_MODEL || "openai/gpt-oss-120b",
+            gemini: env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+          },
+          configured: {
+            kv: Boolean(env.MITRA_KV),
+            groq: Boolean(env.GROQ_API_KEY),
+            gemini: Boolean(env.GEMINI_API_KEY),
+            telegram: Boolean(env.TELEGRAM_BOT_TOKEN),
+            lax_api_key: Boolean(env.LAX_API_KEY),
+            allowed_telegram_id: Boolean(env.ALLOWED_TELEGRAM_ID),
+            telegram_secret: Boolean(env.TELEGRAM_SECRET),
+            knowledge_url: Boolean(env.KNOWLEDGE_URL),
+            github_webhook_secret: Boolean(env.GITHUB_WEBHOOK_SECRET),
+            freellm: Boolean(env.OPUS_BASE_URL && env.OPUS_API_KEY),
+            workers_ai: Boolean(env.AI),
+          },
+          skills: Object.keys(TOOLS),
+          prompt_skills: Object.keys(customSkills),
+        });
+      }
+
+      if (path === "/models-check" && request.method === "GET") {
+        if (!isAuthorizedLax(request, env)) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        const out = { groq_models: [], gemini_models: [], errors: {} };
+        if (env.GROQ_API_KEY) {
+          try {
+            const r = await fetch("https://api.groq.com/openai/v1/models", {
+              headers: { Authorization: `Bearer ${env.GROQ_API_KEY}` },
+              signal: AbortSignal.timeout(10000),
+            });
+            const d = await r.json();
+            out.groq_models = (d.data || []).map((m) => m.id).sort();
+          } catch (e) {
+            out.errors.groq = String(e?.message || e);
+          }
+        }
+        if (env.GEMINI_API_KEY) {
+          try {
+            const r = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+              { signal: AbortSignal.timeout(10000) }
+            );
+            const d = await r.json();
+            out.gemini_models = (d.models || [])
+              .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+              .map((m) => String(m.name || "").replace(/^models\//, ""))
+              .filter((id) => /gemini|gemma/i.test(id));
+          } catch (e) {
+            out.errors.gemini = String(e?.message || e);
+          }
+        }
+        return jsonRes({ ok: true, ...out });
+      }
+
+      if (path === "/setup-webhook" && request.method === "POST") {
+        if (!isAuthorizedLax(request, env)) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        if (!env.TELEGRAM_BOT_TOKEN) {
+          return jsonRes({ ok: false, error: "TELEGRAM_BOT_TOKEN missing" }, 400);
+        }
+        const webhookUrl = `${url.origin}/telegram`;
+        const payload = {
+          url: webhookUrl,
+          allowed_updates: ["message", "edited_message", "callback_query"],
+        };
+        if (env.TELEGRAM_SECRET) payload.secret_token = env.TELEGRAM_SECRET;
+        const tgRes = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const tgData = await tgRes.json();
+        return jsonRes({ ok: Boolean(tgData.ok), webhook_url: webhookUrl, telegram: tgData });
+      }
+
+      if ((path === "/telegram" || path === "/") && request.method === "POST") {
+        if (env.TELEGRAM_SECRET && path === "/telegram") {
+          const got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+          if (!timingSafeEqual(got, env.TELEGRAM_SECRET)) {
+            return new Response("Forbidden", { status: 403 });
+          }
+        }
+        const update = await request.json();
+
+        // 🔊 Speaker button callback handler
+        if (update.callback_query) {
+          const cq = update.callback_query;
+          const fromId = cq.from?.id;
+          if (env.ALLOWED_TELEGRAM_ID && String(fromId) !== String(env.ALLOWED_TELEGRAM_ID)) {
+            return new Response("ok");
+          }
+          ctx.waitUntil(handleCallbackQuery(env, cq));
+          return new Response("ok");
+        }
+
+        const msg = update.message || update.edited_message;
+        const chatId = msg?.chat?.id;
+        const fromId = msg?.from?.id;
+        const hasPayload = Boolean(
+          msg && (msg.text || msg.caption || msg.voice?.file_id || msg.photo?.length || msg.document?.file_id)
+        );
+
+        if (chatId && hasPayload) {
+          if (env.ALLOWED_TELEGRAM_ID && String(fromId) !== String(env.ALLOWED_TELEGRAM_ID)) {
+            return new Response("ok");
+          }
+          ctx.waitUntil(handleTelegramUpdate(env, ctx, msg));
+        }
+        return new Response("ok");
+      }
+
+      if (path === "/lax" && request.method === "POST") {
+        if (!isAuthorizedLax(request, env)) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        const body = await request.json();
+        const message = String(body.message || "").trim();
+        const uiTree = Array.isArray(body.ui_tree) ? body.ui_tree : [];
+
+        if (!message) {
+          return jsonRes({ ok: false, reply: "Command khali tha." }, 400);
+        }
+
+        // Direct AppAgent-lite UI step planner when phone sends screen tree
+        if (uiTree.length > 0) {
+          const step = await planUiStep(env, message, uiTree, body.step || 1);
+          return jsonRes({ ok: true, route: "ui_step", ...step });
+        }
+
+        const result = await processCommand(env, ctx, message, "lax");
+        return jsonRes({ ok: true, ...result });
+      }
+
+      if (path === "/github-webhook" && request.method === "POST") {
+        return handleGithubWebhook(request, env);
+      }
+
+      if (path === "/cron-test" && request.method === "POST") {
+        if (!isAuthorizedLax(request, env)) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        const count = await runScheduled(env);
+        return jsonRes({ ok: true, sent_reminders: count });
+      }
+
+      return jsonRes({ ok: false, error: "Not found" }, 404);
+    } catch (err) {
+      return jsonRes({ ok: false, error: String(err?.message || err) }, 500);
+    }
+  },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(runScheduled(env));
+  },
+};
+
+// -------------------- TELEGRAM HANDLERS --------------------
+async function handleCallbackQuery(env, cq) {
+  try {
+    if (cq.data === "speak" && cq.message?.text) {
+      await answerCallback(env, cq.id, "🔊 Poori awaaz bana raha hoon...");
+      await sendVoiceReply(env, cq.message.chat.id, cq.message.text);
+    } else {
+      await answerCallback(env, cq.id);
+    }
+  } catch {
+    // ignore callback errors
   }
-  return btoa(binary);
 }
 
-function base64ToUint8Array(base64) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+async function handleTelegramUpdate(env, ctx, message) {
+  const chatId = message.chat.id;
+  try {
+    if (env.MITRA_KV) {
+      ctx.waitUntil(env.MITRA_KV.put("owner_chat_id", String(chatId)));
+    }
+
+    const hasPhoto = Boolean(message.photo?.length);
+    const hasVoice = Boolean(message.voice?.file_id);
+    const hasDoc = Boolean(message.document?.file_id);
+    let userText = (message.text || message.caption || "").trim();
+
+    // 1) Voice STT (Groq Whisper)
+    if (hasVoice) {
+      await sendAction(env, chatId, "typing");
+      userText = await transcribeVoice(env, message.voice.file_id);
+      if (!userText) {
+        await sendTelegram(env, chatId, "❌ Awaaz clear nahi sunayi di, ek baar dobara bol do.");
+        return;
+      }
+    }
+
+    const lowerText = userText.toLowerCase();
+
+    // 2) Built-in Slash Commands
+    if (userText === "/start") {
+      await sendTelegram(
+        env,
+        chatId,
+        "Mitra 5-in-1 ready hai! Normal text ya voice message bhejein, reminders/notes set karein, photo/PDF bhejein, ya /memory, /skills aur /debug check karein.",
+        true
+      );
+      return;
+    }
+
+    if (lowerText === "/skills") {
+      const toolList = Object.entries(TOOLS)
+        .map(([name, t]) => `• **${name}** — ${t.description}`)
+        .join("\n");
+      const promptSkills = await getPromptSkills(env);
+      const customList = Object.entries(promptSkills)
+        .map(([n, s]) => `• **${n}** — ${s.trigger}`)
+        .join("\n");
+      await sendTelegram(
+        env,
+        chatId,
+        `🧠 **Built-in 5-in-1 Tools:**\n${toolList}\n\n✨ **Prompt Skills:**\n${customList}`,
+        true
+      );
+      return;
+    }
+
+    if (lowerText === "/memory") {
+      const facts = await kvGetJson(env, "facts", []);
+      const projects = await kvGetJson(env, `proj_${chatId}`, {});
+      const projEntries = Object.entries(projects);
+      const parts = [];
+      if (facts.length) {
+        parts.push(`🧠 **Saved Memory Facts:**\n${facts.map((f) => `• ${f}`).join("\n")}`);
+      }
+      if (projEntries.length) {
+        parts.push(
+          `📌 **Permanent Projects:**\n${projEntries.map(([k, v]) => `• **${k}:** ${v}`).join("\n")}`
+        );
+      }
+      await sendTelegram(
+        env,
+        chatId,
+        parts.length ? parts.join("\n\n") : "Abhi memory khali hai.",
+        true
+      );
+      return;
+    }
+
+    if (lowerText === "/clear" || /(memory|purani baat|chat).*(clear|saaf|bhool|reset|delete)/i.test(userText)) {
+      if (env.MITRA_KV) {
+        await Promise.all([
+          env.MITRA_KV.delete("hist_telegram"),
+          env.MITRA_KV.delete(`mem_${chatId}`),
+        ]);
+      }
+      await sendTelegram(
+        env,
+        chatId,
+        "🧹 Chat history saaf kar di! (Saved Facts, Reminders, Projects aur Notes safe hain.)"
+      );
+      return;
+    }
+
+    if (lowerText === "/debug") {
+      const r =
+        `🔍 **Mitra 5-in-1 Status:**\n\n` +
+        `• **Fast Router (Groq):** ${env.GROQ_API_KEY ? `✅ ${env.GROQ_MODEL || "openai/gpt-oss-120b"}` : "❌ Missing"}\n` +
+        `• **Deep / Vision / Live (Gemini):** ${env.GEMINI_API_KEY ? `✅ ${env.GEMINI_MODEL || "gemini-3.5-flash-lite"}` : "❌ Missing"}\n` +
+        `• **FreeLLM Fallback:** ${env.OPUS_BASE_URL && env.OPUS_API_KEY ? "✅ Configured" : "⚪ Not set"}\n` +
+        `• **KV Memory:** ${env.MITRA_KV ? "✅ Connected" : "❌ Missing"}\n` +
+        `• **Knowledge URL:** ${env.KNOWLEDGE_URL ? "✅ Set" : "⚪ Not set"}\n` +
+        `• **Voice STT / TTS:** ${env.GROQ_API_KEY ? "✅ Whisper" : "❌"} / ${env.GEMINI_API_KEY ? "✅ Puck" : "⚠️ Fallback"}`;
+      await sendTelegram(env, chatId, r);
+      return;
+    }
+
+    // 3) Delete custom prompt skill
+    if (userText.startsWith("/delskill ") || (/skill/i.test(userText) && /(hata|delete|remove|nikal)/i.test(userText))) {
+      const saved = await kvGetJson(env, "skills", {});
+      const found = Object.keys(saved).find((n) => lowerText.includes(n.toLowerCase()));
+      if (found) {
+        delete saved[found];
+        await kvPutJson(env, "skills", saved);
+        await sendTelegram(env, chatId, `🗑️ **${found}** skill hata di hai.`);
+      } else {
+        await sendTelegram(env, chatId, "❌ Yeh custom skill nahi mili.");
+      }
+      return;
+    }
+
+    // 4) Voice / Direct GitHub SKILL.md install
+    if (
+      /(pehli|dusri|teesri|woh|wo|yeh|ye|abhi wali|upar wali|first|second).*(repo|skill|link).*(install|daal|dal|add|laga)/i.test(userText) &&
+      !userText.includes("http")
+    ) {
+      const lastRepos = await kvGetJson(env, `repos_${chatId}`, []);
+      if (lastRepos.length > 0) {
+        let idx = 0;
+        if (/(dusri|doosri|second|2nd)/i.test(userText) && lastRepos[1]) idx = 1;
+        else if (/(teesri|third|3rd)/i.test(userText) && lastRepos[2]) idx = 2;
+        await installGithubUrl(env, chatId, lastRepos[idx]);
+        return;
+      }
+    }
+
+    const githubMatch = userText.match(/https?:\/\/(?:www\.)?(?:github\.com|raw\.githubusercontent\.com)\/\S+/i);
+    if (githubMatch && /(install|add|daal|dal|laga|save|jod|skill)/i.test(userText)) {
+      await installGithubUrl(env, chatId, githubMatch[0]);
+      return;
+    }
+
+    // 5) Desi Auto Skill Creator
+    if (
+      !hasPhoto &&
+      !hasDoc &&
+      !userText.startsWith("/") &&
+      !userText.includes("http") &&
+      /skill/i.test(userText) &&
+      /(bana|create|taiyar|likh|add|save|jod|nayi)/i.test(userText)
+    ) {
+      await sendAction(env, chatId, "typing");
+      await sendTelegram(env, chatId, "🛠️ Nayi skill design kar raha hoon...");
+      const creatorSys = `Tum AI Skill Architect ho. Sirf valid JSON return karo: {"name":"short_name","trigger":"kab chalegi","prompt":"detailed instructions"}`;
+      const raw = await callSmartLlm(env, "groq", creatorSys, userText, true);
+      const parsed = extractJson(raw);
+      if (parsed?.name && parsed?.prompt) {
+        const cleanName = String(parsed.name).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 25);
+        const saved = await kvGetJson(env, "skills", {});
+        saved[cleanName] = { trigger: parsed.trigger || userText, prompt: String(parsed.prompt).slice(0, 3000) };
+        await kvPutJson(env, "skills", saved);
+        await sendTelegram(env, chatId, `✅ **${cleanName}** skill save ho gayi!\n📌 **Kab chalegi:** ${saved[cleanName].trigger}`, true);
+        return;
+      }
+    }
+
+    // 6) Permanent Project Memory update
+    if (
+      !hasPhoto &&
+      !hasDoc &&
+      /(project).*(save|update|add|likh|status|done|baki)/i.test(userText) &&
+      !/(kitna|kahan|dikhao|batao|list)/i.test(userText)
+    ) {
+      const extSys = `Extract project name and short status update from user text. Return STRICT JSON: {"name":"ProjectName","status":"Short Hinglish status"}`;
+      const raw = await callSmartLlm(env, "groq", extSys, userText, true);
+      const parsed = extractJson(raw);
+      if (parsed?.name && parsed?.status) {
+        const projects = await kvGetJson(env, `proj_${chatId}`, {});
+        projects[parsed.name] = parsed.status;
+        await kvPutJson(env, `proj_${chatId}`, projects);
+        await sendTelegram(env, chatId, `📌 **Project save ho gaya!**\n• **${parsed.name}:** ${parsed.status}`, true);
+        return;
+      }
+    }
+
+    // 7) Workers AI Image Generator (when AI binding is configured)
+    if (
+      env.AI &&
+      !hasPhoto &&
+      !hasDoc &&
+      !userText.startsWith("/") &&
+      (/(photo|image|diagram|poster|logo|sketch).*(banao|bana|dikhao|bhejo|create|generate)/i.test(userText) ||
+        /(banao|bana|dikhao|create|generate).*(photo|image|diagram|poster|logo|sketch)/i.test(userText))
+    ) {
+      await generateAndSendImage(env, chatId, userText);
+      return;
+    }
+
+    await sendAction(env, chatId, "typing");
+
+    // 8) Photo Vision or PDF/Document Reader (Gemini Multimodal)
+    if (hasPhoto || hasDoc) {
+      const fileId = hasPhoto ? message.photo[message.photo.length - 1].file_id : message.document.file_id;
+      const mimeType = hasPhoto ? "image/jpeg" : message.document.mime_type || "application/pdf";
+      const fileRes = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${fileId}`);
+      const filePath = (await fileRes.json())?.result?.file_path;
+      if (filePath) {
+        const buf = await (await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${filePath}`)).arrayBuffer();
+        const promptText =
+          userText ||
+          (hasDoc
+            ? "Is document/PDF ko padh kar main points aur summary Hinglish mein batao."
+            : "Is photo mein kya hai? Clear Hinglish mein samjhao.");
+        const visionSys =
+          "Tum Mitra ho—ek helpful Indian AI dost. Hinglish mein clear, crisp points mein jawab do. Markdown tables ya ### headings mat use karo.";
+        const reply = await callGemini(env, visionSys, promptText, false, false, {
+          mime_type: mimeType,
+          data: arrayBufferToBase64(buf),
+        });
+        await sendTelegram(env, chatId, reply || "File analyze nahi ho payi.", true);
+        return;
+      }
+    }
+
+    // 9) Website link summary fetch
+    const webLink = userText.match(/https?:\/\/(?!github\.com|raw\.githubusercontent\.com)\S+/i);
+    if (webLink) {
+      try {
+        const pageRes = await fetch(webLink[0], {
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: AbortSignal.timeout(10000),
+        });
+        const html = await pageRes.text();
+        const cleanText = html
+          .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 6000);
+        if (cleanText.length > 100) {
+          userText = `${userText}\n\n[Website Content Summary ke liye]:\n${cleanText}`;
+        }
+      } catch {
+        // fallback to normal command processing
+      }
+    }
+
+    // 10) Core 5-in-1 Command Router
+    const result = await processCommand(env, ctx, userText, "telegram");
+    const replyText = String(result.reply || "Done.");
+
+    // Save any GitHub links mentioned in reply for voice install
+    const foundRepos = replyText.match(
+      /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s)\]]+)?/gi
+    );
+    if (foundRepos?.length) {
+      ctx.waitUntil(kvPutJson(env, `repos_${chatId}`, [...new Set(foundRepos)].slice(0, 5)));
+    }
+
+    const heardPrefix = hasVoice ? `🎙️ "${userText}"\n\n` : "";
+    await sendTelegram(env, chatId, `${heardPrefix}${replyText}`, true);
+  } catch (err) {
+    await sendTelegram(env, chatId, `Error aa gaya: ${String(err?.message || err)}`);
   }
-  return bytes;
 }
 
-// Gemini TTS raw PCM (24kHz, 16-bit, Mono) ko playable WAV mein badalna
-function pcmToWav(pcmBytes, sampleRate = 24000) {
-  const wavHeader = new ArrayBuffer(44);
-  const view = new DataView(wavHeader);
-  const writeStr = (offset, str) => {
-    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+// -------------------- CORE ROUTER + MEMORY --------------------
+async function processCommand(env, ctx, userText, channel) {
+  const facts = await kvGetJson(env, "facts", []);
+  const histKey = `hist_${channel}`;
+  const history = await kvGetJson(env, histKey, []);
+  const promptSkills = await getPromptSkills(env);
+  const skillDocs = Object.entries(TOOLS)
+    .map(([name, t]) => `- ${name}: ${t.description} | params: ${JSON.stringify(t.parameters)}`)
+    .join("\n");
+  const customSkillHints = Object.entries(promptSkills)
+    .map(([n, s]) => `- [${n}] (${s.trigger}): ${String(s.prompt).slice(0, 260)}`)
+    .join("\n");
+
+  const needsLiveSearch =
+    /(price|rate|sasta|amazon|flipkart|deal|offer|review|news|aaj|today|latest|live|weather|kitne ka)/i.test(userText);
+
+  const routerSystem = `Tum "Mitra" ho (aur phone par "Lax AI" ke through baat karte ho). User Hinglish (Roman Hindi) mein baat karta hai; hamesha natural, concise, warm Hinglish reply do (no markdown tables/### clutter, TTS-friendly short sentences).
+Current IST time: ${getIstNowString()}
+Channel: ${channel}
+
+Saved user memory:
+${facts.length ? facts.map((f) => "- " + f).join("\n") : "(none)"}
+
+Available Tools (route = "tool_call"):
+${skillDocs}
+
+Prompt Skills (apply instructions when matching; for live prices/reviews prefer route = "chat_deep"):
+${customSkillHints}
+
+Phone Device Actions (only use for phone commands):
+- open_app (package_name optional, target_text = app name e.g. "WhatsApp")
+- open_url (url)
+- open_photopea (url: "https://www.photopea.com/")
+- read_screen (target_text = user's goal to do on current screen via UI tree)
+- back / home / recents / scroll_down / scroll_up
+
+Return STRICT JSON only:
+{
+  "route": "chat_fast" | "chat_deep" | "tool_call" | "device_action",
+  "reply": "direct short Hinglish reply if chat_fast or device_action",
+  "tool_name": "name from Available Tools if tool_call",
+  "params": {},
+  "action": "device action name if device_action else none",
+  "package_name": "",
+  "target_text": "",
+  "url": ""
+}
+Rules:
+- Normal quick chat -> "chat_fast"
+- Coding, detailed planning, complex logic, live prices/news/product review -> "chat_deep"
+- Reminder/note/hisaab/memory forget/knowledge/photopea/apk status -> "tool_call"
+- Opening phone apps/scrolling/screen tasks -> "device_action"`;
+
+  const recentText = history
+    .slice(-MAX_HISTORY)
+    .map((m) => `${m.role}: ${m.text}`)
+    .join("\n");
+  const routerPrompt = `${recentText ? "Recent chat:\n" + recentText + "\n\n" : ""}User: ${userText}`;
+
+  const raw = await callSmartLlm(env, "groq", routerSystem, routerPrompt, true);
+  const parsed = extractJson(raw) || { route: "chat_fast", reply: raw };
+
+  let output = {
+    route: parsed.route || "chat_fast",
+    reply: parsed.reply || "Thik hai, samajh gaya.",
+    action: "none",
+    package_name: parsed.package_name || "",
+    target_text: parsed.target_text || "",
+    target_id: "",
+    x: 0,
+    y: 0,
+    text: "",
+    url: parsed.url || "",
+    continue_loop: false,
   };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + pcmBytes.length, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, pcmBytes.length, true);
 
-  const wav = new Uint8Array(44 + pcmBytes.length);
-  wav.set(new Uint8Array(wavHeader), 0);
-  wav.set(pcmBytes, 44);
-  return wav;
+  if (parsed.route === "chat_deep" || (parsed.route === "chat_fast" && needsLiveSearch)) {
+    const deepSys = `Tum Mitra/Lax ho. User ko clear, accurate, grounded Hinglish mein seedhe points mein jawab do. Markdown tables ya ### headings mat use karo.
+User memory: ${facts.join("; ") || "none"}
+Active Prompt Skills:\n${customSkillHints}`;
+    output.route = "chat_deep";
+    output.reply = await callSmartLlm(env, "gemini", deepSys, routerPrompt, false, needsLiveSearch);
+  } else if (parsed.route === "tool_call" && parsed.tool_name && TOOLS[parsed.tool_name]) {
+    const toolOut = await TOOLS[parsed.tool_name].execute(parsed.params || {}, env, channel);
+    if (typeof toolOut === "object" && toolOut !== null) {
+      output.reply = toolOut.reply || "Done.";
+      output.action = toolOut.action || "none";
+      output.url = toolOut.url || "";
+    } else {
+      output.reply = String(toolOut);
+    }
+  } else if (parsed.route === "device_action") {
+    output.action = parsed.action || "none";
+    if (channel === "telegram" && output.action !== "open_photopea" && output.action !== "open_url") {
+      output.reply = "Yeh phone action hai — isse apne Lax AI app par bolein.";
+      output.action = "none";
+    } else if (output.action === "read_screen") {
+      output.target_text = parsed.target_text || userText;
+      output.continue_loop = true;
+    } else if (output.action === "open_photopea") {
+      output.action = "open_url";
+      output.url = "https://www.photopea.com/";
+    }
+  }
+
+  // Save short conversation history
+  const nextHist = [
+    ...history,
+    { role: "user", text: userText.slice(0, 600) },
+    { role: "assistant", text: String(output.reply).slice(0, 400) },
+  ].slice(-MAX_HISTORY);
+  ctx.waitUntil(kvPutJson(env, histKey, nextHist));
+
+  // Mem0-style background fact extraction (skip tiny greetings)
+  if (userText.length >= 14 && !/^(hi|hello|haan|ok|okay|thanks|shukriya|bye)/i.test(userText)) {
+    ctx.waitUntil(extractAndSaveFacts(env, userText, output.reply, facts));
+  }
+
+  return output;
 }
 
-function cleanTextForSpeech(text) {
-  return text
-    .replace(/```[\s\S]*?```/g, " Code screen par bhej diya hai. ")
-    .replace(/—\s*(⚡|🚀|✨|👁️|🌐|📄).*$/gm, "")
-    .replace(/https?:\/\/\S+/g, "")
-    .replace(/[*_`#~•]/g, "")
-    .replace(/\n+/g, ". ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 450);
+// -------------------- APPAGENT-LITE UI TREE PLANNER --------------------
+async function planUiStep(env, goal, uiTree, stepNum) {
+  const compactTree = JSON.stringify(uiTree.slice(0, 45));
+  const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes JSON se next single best step decide karo.
+Available actions: tap | input | scroll_down | scroll_up | back | home | done
+Return STRICT JSON only:
+{
+  "reply": "very short Hinglish status (max 8 words)",
+  "action": "tap" | "input" | "scroll_down" | "scroll_up" | "back" | "home" | "done",
+  "target_id": "node id if present",
+  "target_text": "node text or desc",
+  "x": 0,
+  "y": 0,
+  "text": "text to type if action is input",
+  "continue_loop": true or false
+}
+Rules:
+- Goal achieve ho jaye ya confirmation zaroori ho (e.g. final payment/UPI/delete/send message) toh action="done", continue_loop=false rakho aur reply mein user ko batado.
+- Node ke cx, cy ko x, y mein daalo jab action="tap" ho.`;
+
+  const prompt = `Goal: ${goal}\nStep: ${stepNum}/5\nScreen Nodes: ${compactTree}`;
+  const raw = await callSmartLlm(env, "groq", sys, prompt, true);
+  const parsed = extractJson(raw);
+  if (!parsed) {
+    return {
+      reply: "Screen samajh nahi aayi, manual check kar lein.",
+      action: "done",
+      target_id: "",
+      target_text: "",
+      x: 0,
+      y: 0,
+      text: "",
+      continue_loop: false,
+    };
+  }
+  return {
+    reply: parsed.reply || "Step kar raha hoon.",
+    action: parsed.action || "done",
+    target_id: parsed.target_id || "",
+    target_text: parsed.target_text || "",
+    x: Number(parsed.x || 0),
+    y: Number(parsed.y || 0),
+    text: parsed.text || "",
+    continue_loop: Boolean(parsed.continue_loop && parsed.action !== "done"),
+  };
 }
 
-// --- KV STORAGE ---
-async function getKVJson(env, key, fallback) {
-  if (!env.MITRA_KV) return fallback;
+// -------------------- AUTO FACT EXTRACTION (MEM0 PATTERN) --------------------
+async function extractAndSaveFacts(env, userText, replyText, existingFacts) {
   try {
-    const data = await env.MITRA_KV.get(key, "json");
-    return data ?? fallback;
-  } catch (e) {
-    return fallback;
+    if (!env.MITRA_KV) return;
+    const sys = `Conversation se sirf permanent, useful user facts nikalo (preferences, ongoing projects, shop details, rules, important names). Temporary greetings ya sawal mat nikalo. Agar koi naya fact nahi hai toh empty array return karo.
+Return STRICT JSON: {"facts": ["short fact 1"]}`;
+    const prompt = `Existing facts: ${JSON.stringify(existingFacts.slice(-20))}\nUser: ${userText}\nAssistant: ${replyText}`;
+    const raw = await callSmartLlm(env, "groq", sys, prompt, true);
+    const parsed = extractJson(raw);
+    const found = Array.isArray(parsed?.facts) ? parsed.facts : [];
+    if (!found.length) return;
+
+    const existingLower = new Set(existingFacts.map((f) => f.toLowerCase()));
+    const merged = [...existingFacts];
+    for (const f of found) {
+      const clean = String(f).trim();
+      if (clean.length > 5 && !existingLower.has(clean.toLowerCase())) {
+        merged.push(clean);
+        existingLower.add(clean.toLowerCase());
+      }
+    }
+    if (merged.length !== existingFacts.length) {
+      await kvPutJson(env, "facts", merged.slice(-MAX_FACTS));
+    }
+  } catch {
+    // Silent background failure
   }
 }
 
-async function putKVJson(env, key, value) {
-  if (!env.MITRA_KV) return;
-  try {
-    await env.MITRA_KV.put(key, JSON.stringify(value));
-  } catch (e) {}
-}
+// -------------------- GITHUB WEBHOOK (N8N PATTERN) --------------------
+async function handleGithubWebhook(request, env) {
+  const rawBody = await request.text();
+  const simpleToken = request.headers.get("X-Mitra-Token") || "";
+  const ghSig = request.headers.get("X-Hub-Signature-256") || "";
 
-async function getSkills(env) {
-  const saved = await getKVJson(env, "skills", null);
-  return saved ? { ...DEFAULT_SKILLS, ...saved } : { ...DEFAULT_SKILLS };
-}
-
-async function isVoiceEnabled(env, chatId) {
-  if (!env.MITRA_KV) return true;
-  try {
-    return (await env.MITRA_KV.get(`voice_${chatId}`)) !== "off";
-  } catch (e) {
-    return true;
+  let authorized = false;
+  if (env.LAX_API_KEY && simpleToken && timingSafeEqual(simpleToken, env.LAX_API_KEY)) {
+    authorized = true;
+  } else if (env.GITHUB_WEBHOOK_SECRET && ghSig) {
+    authorized = await verifyGithubSignature(env.GITHUB_WEBHOOK_SECRET, rawBody, ghSig);
   }
+  if (!authorized) {
+    return jsonRes({ ok: false, error: "Unauthorized webhook" }, 401);
+  }
+
+  const payload = JSON.parse(rawBody || "{}");
+  let info = null;
+  let alertText = "";
+
+  if (payload.workflow_run) {
+    if (payload.action !== "completed") {
+      return jsonRes({ ok: true, ignored: true });
+    }
+    const run = payload.workflow_run;
+    info = {
+      repo: payload.repository?.full_name || "GitHub repo",
+      status: run.conclusion || "completed",
+      branch: run.head_branch || "",
+      url: run.html_url || "",
+      time: Date.now(),
+    };
+    const icon = info.status === "success" ? "✅ READY" : "❌ FAILED";
+    alertText = `APK Build ${icon}!\nRepo: ${info.repo}\nWorkflow: ${run.name}\nBranch: ${info.branch}\nLink: ${info.url}`;
+  } else {
+    info = {
+      repo: payload.repo || "lax-ai",
+      status: payload.status || "success",
+      url: payload.url || payload.run_url || "",
+      time: Date.now(),
+    };
+    const icon = info.status === "success" ? "✅" : "⚠️";
+    alertText =
+      payload.message ||
+      `${icon} **Build Alert (${info.repo}):** ${String(info.status).toUpperCase()}\nLink: ${info.url}`;
+  }
+
+  await kvPutJson(env, "latest_apk", info);
+  const targetChatId = env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+  if (targetChatId) {
+    await sendTelegram(env, targetChatId, alertText, false);
+  }
+  return jsonRes({ ok: true, notified: Boolean(targetChatId) });
 }
 
-// --- TELEGRAM API ---
-async function sendMsg(env, chatId, text) {
-  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+// -------------------- CRON REMINDERS & DAILY BRIEFING --------------------
+async function runScheduled(env) {
+  if (!env.MITRA_KV) return 0;
+  const targetChatId = env.ALLOWED_TELEGRAM_ID || (await env.MITRA_KV.get("owner_chat_id"));
+  if (!targetChatId) return 0;
+
+  const list = await kvGetJson(env, "reminders", []);
+  const now = Date.now();
+  const due = list.filter((r) => r.dueMs <= now);
+  const remaining = list.filter((r) => r.dueMs > now);
+
+  let sent = 0;
+  for (const r of due) {
+    await sendTelegram(env, targetChatId, `⏰ **Reminder:** ${r.text}`, true);
+    sent++;
+  }
+  if (due.length > 0) {
+    await kvPutJson(env, "reminders", remaining);
+  }
+
+  // Optional Daily Briefing (set DAILY_BRIEF_HOUR_IST e.g. "9" in env vars)
+  if (env.DAILY_BRIEF_HOUR_IST !== undefined && env.DAILY_BRIEF_HOUR_IST !== "") {
+    const istDate = new Date(now + IST_OFFSET_MS);
+    const istHour = istDate.getUTCHours();
+    const dayKey = `brief_${istDate.toISOString().slice(0, 10)}`;
+    const alreadySent = await env.MITRA_KV.get(dayKey);
+    if (istHour === Number(env.DAILY_BRIEF_HOUR_IST) && !alreadySent) {
+      const pendingText = remaining.length
+        ? remaining.map((r) => `• ${r.text} (${formatIstReadable(r.dueMs)})`).join("\n")
+        : "Aaj koi pending reminder nahi hai.";
+      const projects = await kvGetJson(env, `proj_${targetChatId}`, {});
+      const projLines = Object.entries(projects).map(([k, v]) => `• **${k}:** ${v}`).join("\n");
+      let brief = `🌅 **Good Morning! Mitra Daily Update:**\n\n⏰ **Reminders:**\n${pendingText}`;
+      if (projLines) brief += `\n\n📌 **Active Projects:**\n${projLines}`;
+      await sendTelegram(env, targetChatId, brief, true);
+      await env.MITRA_KV.put(dayKey, "1", { expirationTtl: 86400 });
+    }
+  }
+  return sent;
+}
+
+// -------------------- LLM PROVIDERS + FALLBACK --------------------
+async function callSmartLlm(env, prefer, systemPrompt, userPrompt, jsonMode, useSearch = false) {
+  const order = prefer === "gemini" ? ["gemini", "groq", "freellm"] : ["groq", "gemini", "freellm"];
+  let lastErr = null;
+  for (const provider of order) {
+    try {
+      if (provider === "groq" && env.GROQ_API_KEY) {
+        return await callGroq(env, systemPrompt, userPrompt, jsonMode);
+      }
+      if (provider === "gemini" && env.GEMINI_API_KEY) {
+        try {
+          return await callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch);
+        } catch (gemErr) {
+          if (useSearch) {
+            return await callGemini(env, systemPrompt, userPrompt, jsonMode, false);
+          }
+          throw gemErr;
+        }
+      }
+      if (provider === "freellm" && env.OPUS_BASE_URL && env.OPUS_API_KEY) {
+        return await callFreeLlm(env, systemPrompt, userPrompt);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Koi bhi LLM API key configured nahi hai (GROQ_API_KEY / GEMINI_API_KEY).");
+}
+
+async function callGroq(env, systemPrompt, userPrompt, jsonMode) {
+  const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
+  const makeReq = async (withJsonFmt) => {
+    const body = {
+      model,
+      temperature: jsonMode ? 0.1 : 0.6,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    };
+    if (withJsonFmt) body.response_format = { type: "json_object" };
+    return fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.GROQ_API_KEY}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(16000),
+    });
+  };
+
+  let res = await makeReq(jsonMode);
+  if (!res.ok && jsonMode && res.status === 400) {
+    res = await makeReq(false);
+  }
+  if (!res.ok) throw new Error(`Groq HTTP ${res.status}: ${await res.text()}`);
+  const data = await res.json();
+  const content = data.choices?.[0]?.message?.content?.trim() || "";
+  if (!content) throw new Error("Groq returned empty content");
+  return content;
+}
+
+async function callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch = false, inlineFile = null) {
+  const model = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const userParts = inlineFile ? [{ text: userPrompt }, { inline_data: inlineFile }] : [{ text: userPrompt }];
+  const body = {
+    system_instruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: "user", parts: userParts }],
+    generationConfig: {
+      temperature: jsonMode ? 0.1 : 0.6,
+      ...(jsonMode && !useSearch ? { responseMimeType: "application/json" } : {}),
+    },
+  };
+  if (useSearch && !jsonMode) body.tools = [{ google_search: {} }];
+
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000) }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(22000),
   });
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${await res.text()}`);
+  const data = await res.json();
+  const parts = data.candidates?.[0]?.content?.parts || [];
+  const text = parts.map((p) => p.text || "").join("").trim();
+  if (!text) throw new Error("Gemini returned empty content");
+  return text;
 }
 
-async function sendAction(env, chatId, action = "typing") {
-  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendChatAction`, {
+async function callFreeLlm(env, systemPrompt, userPrompt) {
+  const base = String(env.OPUS_BASE_URL || "").trim().replace(/\/$/, "");
+  if (!base || !env.OPUS_API_KEY) throw new Error("FreeLLM not configured");
+  const res = await fetch(`${base}/chat/completions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, action }),
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${env.OPUS_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: env.CLAUDE_FAST_MODEL || "auto",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(12000),
   });
+  if (!res.ok) throw new Error(`FreeLLM HTTP ${res.status}`);
+  const data = await res.json();
+  const content = data.choices?.[0]?.message?.content?.trim() || "";
+  if (!content) throw new Error("FreeLLM empty response");
+  return content;
 }
 
-// 1. VOICE SUNNA (Groq Whisper Free)
+// -------------------- VOICE STT / TTS & MEDIA --------------------
 async function transcribeVoice(env, fileId) {
-  if (!env.GROQ_API_KEY) return "";
+  if (!env.GROQ_API_KEY || !env.TELEGRAM_BOT_TOKEN) return "";
   try {
     const fileRes = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${fileId}`);
     const filePath = (await fileRes.json())?.result?.file_path;
@@ -138,12 +1072,11 @@ async function transcribeVoice(env, fileId) {
       signal: AbortSignal.timeout(15000),
     });
     return ((await sttRes.json())?.text || "").trim();
-  } catch (e) {
+  } catch {
     return "";
   }
 }
 
-// 2. VOICE BOLNA (Gemini Free Male Voice 'Puck' -> Google TTS Backup)
 async function sendVoiceReply(env, chatId, rawText) {
   const speechText = cleanTextForSpeech(rawText);
   if (!speechText || speechText.length < 2) return;
@@ -153,17 +1086,24 @@ async function sendVoiceReply(env, chatId, rawText) {
   let mimeType = "audio/wav";
   let fileName = "mitra.wav";
 
-  // Primary: Gemini Free TTS (Male: Puck)
   if (env.GEMINI_API_KEY) {
     try {
       const voiceName = env.GEMINI_VOICE || "Puck";
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${env.GEMINI_API_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: `Read this naturally like a friendly Indian friend: ${speechText}` }] }],
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `Read the entire text below completely in a warm, natural Indian Hinglish tone like a friendly peer:\n\n${speechText}`,
+                  },
+                ],
+              },
+            ],
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: {
@@ -171,7 +1111,7 @@ async function sendVoiceReply(env, chatId, rawText) {
               },
             },
           }),
-          signal: AbortSignal.timeout(18000),
+          signal: AbortSignal.timeout(25000),
         }
       );
       if (res.ok) {
@@ -181,10 +1121,11 @@ async function sendVoiceReply(env, chatId, rawText) {
           audioBytes = pcmToWav(base64ToUint8Array(b64), 24000);
         }
       }
-    } catch (e) {}
+    } catch {
+      // fall through to Google TTS backup
+    }
   }
 
-  // Backup: Free Google Translate TTS
   if (!audioBytes) {
     try {
       const shortText = speechText.slice(0, 190);
@@ -195,7 +1136,9 @@ async function sendVoiceReply(env, chatId, rawText) {
         mimeType = "audio/mpeg";
         fileName = "mitra.mp3";
       }
-    } catch (e) {}
+    } catch {
+      return;
+    }
   }
 
   if (!audioBytes) return;
@@ -209,30 +1152,27 @@ async function sendVoiceReply(env, chatId, rawText) {
       method: "POST",
       body: form,
     });
-  } catch (e) {}
+  } catch {
+    // ignore audio upload error
+  }
 }
 
-// 3. FREE PHOTO / DIAGRAM GENERATOR (Workers AI - Flux)
 async function generateAndSendImage(env, chatId, userText) {
-  if (!env.AI) {
-    await sendMsg(env, chatId, "❌ Cloudflare mein Workers AI binding (AI) nahi lagi hai.");
-    return;
-  }
   await sendAction(env, chatId, "upload_photo");
-  await sendMsg(env, chatId, "🎨 Photo/Diagram bana raha hoon, bas 5 second...");
-
-  const promptSys =
-    "Convert the user's request into a crisp English image generation prompt (max 60 words). For diagrams, specify clean labeled technical illustration style. Return ONLY the prompt.";
-  const promptRes = await callAI(env, promptSys, [], userText, false, false);
-  const engPrompt = (promptRes.reply || userText).replace(/["\n]/g, " ").trim().slice(0, 400);
-
+  await sendTelegram(env, chatId, "🎨 Photo/Diagram bana raha hoon, bas 5 second...");
   try {
+    const promptSys =
+      "Convert the user's request into a crisp English image generation prompt (max 60 words). Return ONLY the prompt.";
+    const engPrompt = (await callSmartLlm(env, "groq", promptSys, userText, false))
+      .replace(/["\n]/g, " ")
+      .trim()
+      .slice(0, 400);
     const aiRes = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", {
-      prompt: engPrompt,
+      prompt: engPrompt || userText,
       num_steps: 4,
     });
     if (!aiRes?.image) {
-      await sendMsg(env, chatId, "❌ Image nahi ban payi, ek baar dobara try karo.");
+      await sendTelegram(env, chatId, "❌ Image nahi ban payi, ek baar dobara try karo.");
       return;
     }
     const form = new FormData();
@@ -241,99 +1181,11 @@ async function generateAndSendImage(env, chatId, userText) {
     form.append("photo", new Blob([base64ToUint8Array(aiRes.image)], { type: "image/jpeg" }), "mitra.jpg");
     await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: "POST", body: form });
   } catch (e) {
-    await sendMsg(env, chatId, `❌ Image error: ${e.message}`);
+    await sendTelegram(env, chatId, `❌ Image error: ${e.message}`);
   }
 }
 
-// 4. GEMINI (Live Search / Vision / PDF)
-async function callGemini(env, sys, history, userText, useSearch = false, inlineFile = null) {
-  if (!env.GEMINI_API_KEY) return { reply: "", usedModel: "" };
-  try {
-    const model = env.GEMINI_MODEL || "gemini-2.5-flash";
-    const userParts = [{ text: userText }];
-    if (inlineFile) userParts.push({ inline_data: inlineFile });
-
-    const contents = [
-      ...history.map((m) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }],
-      })),
-      { role: "user", parts: userParts },
-    ];
-
-    const body = { system_instruction: { parts: [{ text: sys }] }, contents };
-    if (useSearch) body.tools = [{ google_search: {} }];
-
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(22000),
-      }
-    );
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const reply = parts.map((p) => p.text || "").join("").trim();
-    const label = inlineFile
-      ? inlineFile.mime_type.includes("pdf")
-        ? "📄 Gemini PDF Reader"
-        : "👁️ Gemini Vision"
-      : useSearch
-      ? "🌐 Gemini Live Search"
-      : "✨ Gemini";
-    return { reply, usedModel: reply ? label : "" };
-  } catch (e) {
-    return { reply: "", usedModel: "" };
-  }
-}
-
-// 5. 3-BRAIN AI CALLER
-async function callAI(env, sys, history, userText, isHeavy = false, needsLiveSearch = false) {
-  if (needsLiveSearch && env.GEMINI_API_KEY) {
-    const searchRes = await callGemini(env, sys, history, userText, true);
-    if (searchRes.reply) return searchRes;
-  }
-
-  let reply = "";
-  let usedModel = "";
-  const claudeModel = isHeavy ? env.CLAUDE_SMART_MODEL || "auto" : env.CLAUDE_FAST_MODEL || "auto";
-  const openAIMessages = [{ role: "system", content: sys }, ...history, { role: "user", content: userText }];
-
-  if (env.OPUS_BASE_URL && env.OPUS_API_KEY) {
-    try {
-      const res = await fetch(`${env.OPUS_BASE_URL.replace(/\/$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.OPUS_API_KEY}` },
-        body: JSON.stringify({ model: claudeModel, messages: openAIMessages }),
-        signal: AbortSignal.timeout(16000),
-      });
-      reply = (await res.json())?.choices?.[0]?.message?.content || "";
-      if (reply) usedModel = `⚡ FreeLLM (${claudeModel})`;
-    } catch (e) {}
-  }
-
-  if (!reply && env.GROQ_API_KEY) {
-    try {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.GROQ_API_KEY}` },
-        body: JSON.stringify({ model: env.GROQ_MODEL || "openai/gpt-oss-120b", messages: openAIMessages }),
-        signal: AbortSignal.timeout(14000),
-      });
-      reply = (await res.json())?.choices?.[0]?.message?.content || "";
-      if (reply) usedModel = "🚀 Groq";
-    } catch (e) {}
-  }
-
-  if (!reply && env.GEMINI_API_KEY) {
-    return await callGemini(env, sys, history, userText, false);
-  }
-  return { reply, usedModel };
-}
-
-// 6. GITHUB SKILL FETCHER + COMPATIBILITY CHECKER
+// -------------------- GITHUB SKILL FETCHER --------------------
 async function fetchGithubSkill(rawUrl) {
   const cleanUrl = rawUrl.replace(/[)>.,]+$/, "");
   const urlsToTry = [];
@@ -380,302 +1232,249 @@ async function fetchGithubSkill(rawUrl) {
           };
         }
       }
-    } catch (e) {}
+    } catch {
+      // try next URL
+    }
   }
   return { ok: false };
 }
 
 async function installGithubUrl(env, chatId, url) {
-  await sendMsg(env, chatId, "⏳ GitHub repo check kar raha hoon...");
+  await sendTelegram(env, chatId, "⏳ GitHub repo check kar raha hoon...");
   const fetched = await fetchGithubSkill(url);
   if (!fetched.ok) {
-    await sendMsg(env, chatId, "❌ Is GitHub link mein koi readable SKILL.md ya README.md nahi mili.");
+    await sendTelegram(env, chatId, "❌ Is GitHub link mein koi readable SKILL.md ya README.md nahi mili.");
     return;
   }
   const descMatch = fetched.content.match(/description:\s*(.+)/i);
   const trigger = descMatch ? descMatch[1].trim().slice(0, 120) : `Jab user '${fetched.name}' se juda kaam maange`;
-  const saved = await getKVJson(env, "skills", {});
+  const saved = await kvGetJson(env, "skills", {});
   saved[fetched.name] = { trigger, prompt: fetched.content.slice(0, 3000) };
-  await putKVJson(env, "skills", saved);
+  await kvPutJson(env, "skills", saved);
 
-  let msg = `✅ '${fetched.name}' skill install ho gayi!\nAb jab bhi isse juda kaam bologe, main khud use kar lunga.`;
+  let msg = `✅ **${fetched.name}** skill install ho gayi!\nAb jab bhi isse juda kaam bologe, main khud use kar lunga.`;
   if (fetched.needsLocalPC) {
-    msg += `\n\n⚠️ Note: Is repo mein Python/PC scripts hain—cloud par local code nahi chalega, par main iske saare rules aur workflow 100% follow karunga.`;
+    msg += `\n\n⚠️ **Note:** Is repo mein Python/PC scripts hain—cloud par local code nahi chalega, par main iske rules aur workflow follow karunga.`;
   }
-  await sendMsg(env, chatId, msg);
-  if (await isVoiceEnabled(env, chatId)) {
-    await sendVoiceReply(env, chatId, `Done bhai! ${fetched.name} skill install ho gayi hai.`);
+  await sendTelegram(env, chatId, msg, true);
+}
+
+// -------------------- HELPERS --------------------
+function isAuthorizedLax(request, env) {
+  if (!env.LAX_API_KEY) return true;
+  const auth = request.headers.get("Authorization") || "";
+  return timingSafeEqual(auth, `Bearer ${env.LAX_API_KEY}`);
+}
+
+async function getPromptSkills(env) {
+  const saved = await kvGetJson(env, "skills", null);
+  return saved ? { ...DEFAULT_PROMPT_SKILLS, ...saved } : { ...DEFAULT_PROMPT_SKILLS };
+}
+
+function formatForTelegram(text) {
+  let s = String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  s = s.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, "<pre>$1</pre>");
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+  s = s.replace(/^-{3,}$/gm, "──────────");
+  s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  s = s.replace(/^\s*[\*-]\s+/gm, "• ");
+  return s.slice(0, 3950);
+}
+
+function cleanTextForSpeech(text) {
+  return String(text || "")
+    .replace(/^🎙️\s*".*?"\s*/s, "")
+    .replace(/```[\s\S]*?```/g, " Code screen par bhej diya hai. ")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/[*_`#~•|─]/g, " ")
+    .replace(/\n+/g, ". ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 2500);
+}
+
+async function sendTelegram(env, chatId, text, withSpeaker = false) {
+  if (!env.TELEGRAM_BOT_TOKEN) return;
+  const full = String(text || "Done.");
+  const chunks = [];
+  for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const isLast = idx === chunks.length - 1;
+    const replyMarkup =
+      withSpeaker && isLast
+        ? { inline_keyboard: [[{ text: "🔊 Suno", callback_data: "speak" }]] }
+        : undefined;
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: formatForTelegram(chunks[idx]),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      }),
+    });
+    if (!res.ok) {
+      await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: chunks[idx].replace(/[*#`]/g, "").slice(0, 3950),
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        }),
+      });
+    }
   }
 }
 
-export default {
-  // DAILY MORNING REMINDER (Cloudflare Cron Trigger)
-  async scheduled(event, env, ctx) {
-    if (!env.MITRA_KV) return;
-    const ownerChatId = await env.MITRA_KV.get("owner_chat_id");
-    if (!ownerChatId) return;
+async function answerCallback(env, callbackQueryId, text = "") {
+  if (!env.TELEGRAM_BOT_TOKEN) return;
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+  });
+}
 
-    const projects = await getKVJson(env, `proj_${ownerChatId}`, {});
-    const notes = await getKVJson(env, `notes_${ownerChatId}`, []);
-    const projList = Object.entries(projects)
-      .map(([k, v]) => `• ${k}: ${v}`)
-      .join("\n");
-    const noteList = notes.slice(-5).map((n) => `• ${n}`).join("\n");
+async function sendAction(env, chatId, action = "typing") {
+  if (!env.TELEGRAM_BOT_TOKEN) return;
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendChatAction`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, action }),
+  });
+}
 
-    if (!projList && !noteList) return;
-    let msg = "🌅 Good Morning bhai! Aaj ka quick update:\n\n";
-    if (projList) msg += `📌 Active Projects:\n${projList}\n\n`;
-    if (noteList) msg += `📝 Recent Notes / Hisaab:\n${noteList}`;
-    await sendMsg(env, ownerChatId, msg);
-  },
+function arrayBufferToBase64(buffer) {
+  let binary = "";
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
-  async fetch(request, env) {
-    if (request.method !== "POST") return new Response("Mitra Super-Agent is live!", { status: 200 });
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
-    try {
-      const update = await request.json();
-      const message = update.message;
-      if (!message || (!message.text && !message.photo && !message.voice && !message.document)) {
-        return new Response("OK", { status: 200 });
+function pcmToWav(pcmBytes, sampleRate = 24000) {
+  const wavHeader = new ArrayBuffer(44);
+  const view = new DataView(wavHeader);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + pcmBytes.length, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, pcmBytes.length, true);
+
+  const wav = new Uint8Array(44 + pcmBytes.length);
+  wav.set(new Uint8Array(wavHeader), 0);
+  wav.set(pcmBytes, 44);
+  return wav;
+}
+
+async function kvGetJson(env, key, fallback) {
+  if (!env.MITRA_KV) return fallback;
+  try {
+    const val = await env.MITRA_KV.get(key, "json");
+    return val ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function kvPutJson(env, key, value) {
+  if (!env.MITRA_KV) return;
+  await env.MITRA_KV.put(key, JSON.stringify(value));
+}
+
+function getIstNowString() {
+  return new Date(Date.now() + IST_OFFSET_MS).toISOString().replace("Z", "+05:30");
+}
+
+function formatIstReadable(ms) {
+  const d = new Date(ms + IST_OFFSET_MS);
+  const iso = d.toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} IST`;
+}
+
+function parseDueMs(raw) {
+  if (!raw) return NaN;
+  let s = String(raw).trim().replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, "$1T$2");
+  if (!/(Z|[+-]\d{2}:\d{2})$/i.test(s)) s += "+05:30";
+  return Date.parse(s);
+}
+
+function extractJson(text) {
+  if (!text) return null;
+  const cleaned = String(text).replace(/```json/gi, "").replace(/```/g, "").trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      } catch {
+        return null;
       }
-
-      const chatId = message.chat.id;
-      if (env.MITRA_KV) await env.MITRA_KV.put("owner_chat_id", String(chatId));
-
-      const hasPhoto = Boolean(message.photo?.length);
-      const hasVoice = Boolean(message.voice?.file_id);
-      const hasDoc = Boolean(message.document?.file_id);
-      let userText = (message.text || message.caption || "").trim();
-
-      if (hasVoice) {
-        await sendAction(env, chatId, "typing");
-        userText = await transcribeVoice(env, message.voice.file_id);
-        if (!userText) {
-          await sendMsg(env, chatId, "❌ Awaaz clear nahi sunayi di, ek baar dobara bol do.");
-          return new Response("OK", { status: 200 });
-        }
-      }
-
-      const lowerText = userText.toLowerCase();
-
-      // 0. VOICE TOGGLE
-      if (/(awaaz|voice|bolna).*(band|off|roko|mat)|sirf text|chup ho/i.test(userText)) {
-        if (env.MITRA_KV) await env.MITRA_KV.put(`voice_${chatId}`, "off");
-        await sendMsg(env, chatId, "🔇 Awaaz band kar di hai. Ab sirf text mein jawab dunga.");
-        return new Response("OK", { status: 200 });
-      }
-      if (/(awaaz|voice|bolkar).*(chalu|on|start|shuru)/i.test(userText)) {
-        if (env.MITRA_KV) await env.MITRA_KV.put(`voice_${chatId}`, "on");
-        const msg = "🔊 Awaaz chalu ho gayi! Ab text ke saath bolkar bhi bataunga.";
-        await sendMsg(env, chatId, msg);
-        await sendVoiceReply(env, chatId, msg);
-        return new Response("OK", { status: 200 });
-      }
-
-      // 1. MEMORY CLEAR
-      if (userText === "/clear" || /(memory|purani baat|chat).*(clear|saaf|bhool|reset|delete)/i.test(userText)) {
-        if (env.MITRA_KV) await env.MITRA_KV.delete(`mem_${chatId}`);
-        await sendMsg(env, chatId, "🧹 Chat memory saaf kar di! (Aapke saved Projects aur Notes safe hain.)");
-        return new Response("OK", { status: 200 });
-      }
-
-      // 2. PERMANENT PROJECT MEMORY (Save / Update / View)
-      if (/(project).*(save|update|add|likh|note|status|done|baki)/i.test(userText) && !/(kitna|kahan|dikhao|batao|list)/i.test(userText)) {
-        const projects = await getKVJson(env, `proj_${chatId}`, {});
-        const extSys = `Extract project name and short status update from user text. Return ONLY JSON: {"name":"ProjectName","status":"Short Hinglish status (done & pending)"}`;
-        const res = await callAI(env, extSys, [], userText, false, false);
-        try {
-          const parsed = JSON.parse(res.reply.match(/\{[\s\S]*\}/)[0]);
-          if (parsed.name && parsed.status) {
-            projects[parsed.name] = parsed.status;
-            await putKVJson(env, `proj_${chatId}`, projects);
-            const msg = `📌 Project save ho gaya!\n• ${parsed.name}: ${parsed.status}`;
-            await sendMsg(env, chatId, msg);
-            if (await isVoiceEnabled(env, chatId)) await sendVoiceReply(env, chatId, `Done bhai, ${parsed.name} ka update save kar liya hai.`);
-            return new Response("OK", { status: 200 });
-          }
-        } catch (e) {}
-      }
-
-      // 3. QUICK HISAAB / NOTES TRACKER
-      if (/^(note|hisaab|hisab|kharcha|remind|yaad rakh)/i.test(userText) || /(note kar|hisaab likh|kharcha likh|yaad rakhna)/i.test(userText)) {
-        const notes = await getKVJson(env, `notes_${chatId}`, []);
-        const dateStr = new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
-        notes.push(`[${dateStr}] ${userText}`);
-        await putKVJson(env, `notes_${chatId}`, notes.slice(-30));
-        await sendMsg(env, chatId, `📝 Note/Hisaab save ho gaya!\nTotal saved: ${notes.length}`);
-        if (await isVoiceEnabled(env, chatId)) await sendVoiceReply(env, chatId, "Save kar liya bhai.");
-        return new Response("OK", { status: 200 });
-      }
-      if (/(mera|saara|sara|all)\s*(hisaab|hisab|kharcha|notes?)\s*(dikhao|batao|list)/i.test(userText)) {
-        const notes = await getKVJson(env, `notes_${chatId}`, []);
-        const msg = notes.length ? `📝 Aapke saved Notes & Hisaab:\n\n${notes.map((n, i) => `${i + 1}. ${n}`).join("\n")}` : "Abhi koi note ya hisaab save nahi hai.";
-        await sendMsg(env, chatId, msg);
-        return new Response("OK", { status: 200 });
-      }
-
-      // 4. VOICE SE "WOH WALI / PEHLI WALI REPO INSTALL KARDO"
-      if (/(pehli|dusri|teesri|woh|wo|yeh|ye|abhi wali|upar wali|first|second).*(repo|skill|link).*(install|daal|dal|add|laga)/i.test(userText) && !userText.includes("http")) {
-        const lastRepos = await getKVJson(env, `repos_${chatId}`, []);
-        if (lastRepos.length > 0) {
-          let idx = 0;
-          if (/(dusri|doosri|second|2nd)/i.test(userText) && lastRepos[1]) idx = 1;
-          else if (/(teesri|third|3rd)/i.test(userText) && lastRepos[2]) idx = 2;
-          await installGithubUrl(env, chatId, lastRepos[idx]);
-          return new Response("OK", { status: 200 });
-        }
-      }
-
-      // 5. DIRECT GITHUB LINK INSTALL
-      const githubMatch = userText.match(/https?:\/\/(?:www\.)?(?:github\.com|raw\.githubusercontent\.com)\/\S+/i);
-      if (githubMatch && /(install|add|daal|dal|laga|save|jod|skill)/i.test(userText)) {
-        await installGithubUrl(env, chatId, githubMatch[0]);
-        return new Response("OK", { status: 200 });
-      }
-
-      // 6. SKILLS LIST & DELETE
-      if (userText === "/skills" || (!/(bana|create|hata|delete|install)/i.test(userText) && /(meri|saari|all|konsi)\s+skills?|skills?\s+(dikhao|batao|list)/i.test(userText))) {
-        const skills = await getSkills(env);
-        const list = Object.entries(skills).map(([n, s]) => `• ${n} — ${s.trigger}`).join("\n");
-        await sendMsg(env, chatId, `🧠 Active Skills:\n\n${list}`);
-        return new Response("OK", { status: 200 });
-      }
-      if (userText.startsWith("/delskill ") || (/skill/i.test(userText) && /(hata|delete|remove|nikal)/i.test(userText))) {
-        const saved = await getKVJson(env, "skills", {});
-        const found = Object.keys(saved).find((n) => lowerText.includes(n.toLowerCase()));
-        if (found) {
-          delete saved[found];
-          await putKVJson(env, "skills", saved);
-          await sendMsg(env, chatId, `🗑️ '${found}' skill hata di hai.`);
-        } else {
-          await sendMsg(env, chatId, "❌ Yeh custom skill nahi mili.");
-        }
-        return new Response("OK", { status: 200 });
-      }
-
-      // 7. DESI AUTO SKILL CREATOR
-      if (!hasPhoto && !hasDoc && !userText.startsWith("/") && !userText.includes("http") && /skill/i.test(userText) && /(bana|create|taiyar|likh|add|save|jod|nayi)/i.test(userText)) {
-        await sendAction(env, chatId, "typing");
-        await sendMsg(env, chatId, "🛠️ Nayi skill design kar raha hoon...");
-        const creatorSys = `Tum AI Skill Architect ho. Sirf valid JSON return karo: {"name":"short_name","trigger":"kab chalegi","prompt":"detailed instructions"}`;
-        const aiResult = await callAI(env, creatorSys, [], userText, true, false);
-        try {
-          const parsed = JSON.parse(aiResult.reply.match(/\{[\s\S]*\}/)[0]);
-          const cleanName = String(parsed.name).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 25);
-          const saved = await getKVJson(env, "skills", {});
-          saved[cleanName] = { trigger: parsed.trigger, prompt: parsed.prompt.slice(0, 3000) };
-          await putKVJson(env, "skills", saved);
-          await sendMsg(env, chatId, `✅ '${cleanName}' skill save ho gayi!\n📌 Kab chalegi: ${parsed.trigger}`);
-          if (await isVoiceEnabled(env, chatId)) await sendVoiceReply(env, chatId, `Done bhai, ${cleanName} skill save ho gayi hai.`);
-          return new Response("OK", { status: 200 });
-        } catch (e) {}
-      }
-
-      // 8. PHOTO / DIAGRAM GENERATOR
-      if (!hasPhoto && !hasDoc && !userText.startsWith("/") && (/(photo|image|diagram|poster|logo|sketch).*(banao|bana|dikhao|bhejo|create|generate)/i.test(userText) || /(banao|bana|dikhao|create|generate).*(photo|image|diagram|poster|logo|sketch)/i.test(userText))) {
-        await generateAndSendImage(env, chatId, userText);
-        return new Response("OK", { status: 200 });
-      }
-
-      // 9. WEBSITE / ARTICLE LINK SUMMARY
-      const webLink = userText.match(/https?:\/\/(?!github\.com|raw\.githubusercontent\.com)\S+/i);
-      if (webLink && !hasPhoto && !hasDoc) {
-        await sendAction(env, chatId, "typing");
-        try {
-          const pageRes = await fetch(webLink[0], { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(10000) });
-          const html = await pageRes.text();
-          const cleanText = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 6000);
-          if (cleanText.length > 100) {
-            userText = `${userText}\n\n[Website Content Summary ke liye]:\n${cleanText}`;
-          }
-        } catch (e) {}
-      }
-
-      // 10. /debug
-      if (userText === "/debug") {
-        let r = "🔍 Mitra Super-Agent Status:\n\n";
-        r += `KV Memory: ${env.MITRA_KV ? "✅ Connected" : "❌ Missing"}\n`;
-        r += `Workers AI (Images): ${env.AI ? "✅ Connected" : "❌ Missing"}\n`;
-        r += `Voice Sunna (Groq): ${env.GROQ_API_KEY ? "✅ Ready" : "❌ Missing"}\n`;
-        r += `Voice Bolna (Gemini Puck): ${env.GEMINI_API_KEY ? "✅ Ready" : "⚠️ Google Fallback"}\n`;
-        r += `Live Search / Vision / PDF: ${env.GEMINI_API_KEY ? "✅ Ready" : "❌ Missing"}`;
-        await sendMsg(env, chatId, r);
-        return new Response("OK", { status: 200 });
-      }
-
-      await sendAction(env, chatId, "typing");
-
-      // SYSTEM PROMPT + PERMANENT PROJECTS + SKILLS
-      const skills = await getSkills(env);
-      const projects = await getKVJson(env, `proj_${chatId}`, {});
-      const projContext = Object.keys(projects).length
-        ? `\n\nUser ke Permanent Projects:\n${Object.entries(projects).map(([k, v]) => `- ${k}: ${v}`).join("\n")}`
-        : "";
-
-      let sys = `Tum Mitra ho—ek warm, smart aur friendly personal Super-Agent.
-Rules:
-1. Hamesha seedha, bina gyaan diye, natural Hinglish mein dost ki tarah baat karo.
-2. Har useful jawab ke end mein 1 chhota smart suggestion ya agla helpful step offer karo.
-3. Agar user kisi kaam ke liye best GitHub repo/skill maange, toh real GitHub URLs do aur saaf batao ki kaunsi Mitra mein direct install ho sakti hai (pure prompt/markdown) aur kaunsi mein PC/Python chahiye.${projContext}`;
-
-      const skillsGuide = Object.entries(skills).map(([n, s]) => `- Skill [${n}] (${s.trigger}): ${s.prompt}`).join("\n");
-      sys += `\n\nAvailable Skills (match hone par automatically follow karo):\n${skillsGuide}`;
-
-      const history = await getKVJson(env, `mem_${chatId}`, []);
-      let reply = "";
-      let usedModel = "";
-
-      // PDF / DOCUMENT READER OR PHOTO VISION
-      if (hasPhoto || hasDoc) {
-        const fileId = hasPhoto ? message.photo[message.photo.length - 1].file_id : message.document.file_id;
-        const mimeType = hasPhoto ? "image/jpeg" : message.document.mime_type || "application/pdf";
-        const fileRes = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${fileId}`);
-        const filePath = (await fileRes.json())?.result?.file_path;
-        if (filePath) {
-          const buf = await (await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${filePath}`)).arrayBuffer();
-          const promptText = userText || (hasDoc ? "Is document/PDF ko padh kar main points aur summary Hinglish mein batao." : "Is photo mein kya hai? Clear Hinglish mein samjhao.");
-          const res = await callGemini(env, sys, history, promptText, false, { mime_type: mimeType, data: arrayBufferToBase64(buf) });
-          reply = res.reply;
-          usedModel = res.usedModel;
-        }
-      } else {
-        const needsLiveSearch = /(price|rate|sasta|amazon|flipkart|deal|offer|review|news|aaj|today|latest|live|weather|repo|github|best skill|search|kitne ka)/i.test(userText);
-        const isHeavy = userText.length > 80 || /code|script|error|fix|compare|plan|detail|banao|likho/i.test(userText);
-        const res = await callAI(env, sys, history, userText, isHeavy, needsLiveSearch);
-        reply = res.reply;
-        usedModel = res.usedModel;
-      }
-
-      if (!reply) {
-        reply = "Abhi AI server respond nahi kar raha, thodi der baad try karein.";
-      } else {
-        // Agar reply mein GitHub repo links aaye hain toh save kar lo (voice install ke liye)
-        const foundRepos = reply.match(/https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s)\]]+)?/gi);
-        if (foundRepos?.length) {
-          await putKVJson(env, `repos_${chatId}`, [...new Set(foundRepos)].slice(0, 5));
-        }
-
-        const updatedHistory = [
-          ...history,
-          { role: "user", content: hasPhoto ? `[Photo] ${userText}` : hasDoc ? `[PDF/Doc] ${userText}` : userText },
-          { role: "assistant", content: reply },
-        ];
-        await putKVJson(env, `mem_${chatId}`, updatedHistory.slice(-10));
-
-        const heardPrefix = hasVoice ? `🎙️ "${userText}"\n\n` : "";
-        const finalReply = usedModel ? `${heardPrefix}${reply}\n\n— ${usedModel}` : `${heardPrefix}${reply}`;
-        await sendMsg(env, chatId, finalReply);
-
-        if (await isVoiceEnabled(env, chatId)) {
-          await sendVoiceReply(env, chatId, reply);
-        }
-        return new Response("OK", { status: 200 });
-      }
-
-      await sendMsg(env, chatId, reply);
-      return new Response("OK", { status: 200 });
-    } catch (e) {
-      return new Response("OK", { status: 200 });
     }
-  },
-};
+    return null;
+  }
+}
+
+function jsonRes(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function verifyGithubSignature(secret, rawBody, headerSig) {
+  if (!headerSig.startsWith("sha256=")) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
+  const hex = [...new Uint8Array(sigBuf)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return timingSafeEqual(`sha256=${hex}`, headerSig.toLowerCase());
+}
