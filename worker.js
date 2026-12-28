@@ -4,7 +4,7 @@
  * 1. Zero-LLM Instant Fast-Path + Smart Model Router (Groq gpt-oss-20b fast / Gemini deep / FreeLLM fallback + Live Search)
  * 2. Mem0-style Auto Fact-Extraction Shared Memory + Permanent Projects (Cloudflare KV)
  * 3. AppAgent-lite UI Tree Planner (/lax, max 8 steps, legit open_url_and_act / open_app_and_act, pauses before sensitive actions)
- * 4. 14 Plug-and-Play Skills Registry (TOOLS) + 10 Prompt Skills + GitHub SKILL.md Installer
+ * 4. 17 Plug-and-Play Skills Registry (TOOLS) + 8 Built-in Prompt Skills + GitHub SKILL.md Installer
  * 5. n8n-style GitHub Webhook + IST Cron Reminders/Routines/Page Watchers/Daily Briefing + Khoj Knowledge Fetch
  * 6. Preserved Telegram Voice STT (Groq Whisper), Suno TTS (Gemini Puck + Google fallback), Photo/PDF Vision
  */
@@ -221,7 +221,7 @@ const TOOLS = {
       const kw = String(params.keyword || "").toLowerCase().trim();
       if (!kw) return "Kaunsa fact hatana hai, keyword batayein.";
       const facts = await kvGetJson(env, "facts", []);
-      const next = facts.filter((f) => !f.toLowerCase().includes(kw));
+      const next = facts.filter((f) => !factText(f).toLowerCase().includes(kw));
       if (next.length === facts.length) return `Memory mein "${kw}" se juda fact nahi mila.`;
       await kvPutJson(env, "facts", next);
       return `Memory se "${kw}" wale facts hata diye.`;
@@ -260,10 +260,10 @@ const TOOLS = {
     parameters: { url: "https URL", query: "optional question about the page" },
     async execute(params, env) {
       const targetUrl = String(params.url || "").trim();
-      if (!/^https?:\/\//i.test(targetUrl)) return "Valid http/https URL dein.";
+      if (!isSafePublicUrl(targetUrl)) return "Sirf safe public http/https URL dein (localhost/private IP allowed nahi hai).";
       let content = "";
       try {
-        const jinaRes = await fetch(`https://r.jina.ai/${targetUrl}`, {
+        const jinaRes = await fetch(`https://r.jina.ai/${encodeURIComponent(targetUrl)}`, {
           headers: { "User-Agent": "Mitra-Worker" },
           signal: AbortSignal.timeout(10000),
         });
@@ -428,7 +428,7 @@ const TOOLS = {
       }
 
       const url = String(params.url || "").trim();
-      if (!/^https?:\/\//i.test(url)) return "Valid http/https URL dein.";
+      if (!isSafePublicUrl(url)) return "Sirf safe public http/https URL dein (localhost/private IP allowed nahi hai).";
       const label = String(params.label || url.replace(/^https?:\/\//i, "").slice(0, 32)).trim();
       let initialHash = "";
       try {
@@ -532,6 +532,96 @@ const TOOLS = {
       return `Latest build (${info.repo || "repo"}): ${info.status || "unknown"}\nTime: ${formatIstReadable(info.time || Date.now())}\nLink: ${info.url || "N/A"}`;
     },
   },
+
+  gst_margin_calc: {
+    description: "Deterministic Indian GST (inclusive/exclusive), discount, profit margin, and simple EMI calculator.",
+    parameters: {
+      mode: "gst_add | gst_remove | margin | discount | emi",
+      amount: "number (INR)",
+      rate: "percent (e.g. 18 for GST/discount/margin, or annual interest rate for emi)",
+      cost: "cost price for margin mode (optional)",
+      months: "tenure in months for emi mode (optional)",
+    },
+    async execute(params) {
+      const mode = String(params.mode || "gst_add").toLowerCase().trim();
+      const amount = Number(params.amount || 0);
+      const rate = Number(params.rate ?? 18);
+      if (!Number.isFinite(amount) || amount <= 0) return "Valid positive INR amount batayein.";
+      const fmt = (n) => `₹${(Math.round(n * 100) / 100).toLocaleString("en-IN")}`;
+      if (mode === "gst_add") {
+        const gst = (amount * rate) / 100;
+        return `Base: ${fmt(amount)} | GST (${rate}%): ${fmt(gst)} | Final Total: ${fmt(amount + gst)}`;
+      }
+      if (mode === "gst_remove") {
+        const base = amount / (1 + rate / 100);
+        const gst = amount - base;
+        return `Gross: ${fmt(amount)} | Base Price: ${fmt(base)} | Included GST (${rate}%): ${fmt(gst)}`;
+      }
+      if (mode === "discount") {
+        const off = (amount * rate) / 100;
+        return `MRP: ${fmt(amount)} | Discount (${rate}%): -${fmt(off)} | Net Price: ${fmt(amount - off)}`;
+      }
+      if (mode === "margin") {
+        const cost = Number(params.cost || 0);
+        if (!Number.isFinite(cost) || cost <= 0) return "Margin nikalne ke liye valid cost aur selling amount dein.";
+        const profit = amount - cost;
+        const pctOnCost = (profit / cost) * 100;
+        const pctOnSale = (profit / amount) * 100;
+        return `Cost: ${fmt(cost)} | Sell: ${fmt(amount)} | Profit: ${fmt(profit)} (Markup: ${pctOnCost.toFixed(1)}%, Margin: ${pctOnSale.toFixed(1)}%)`;
+      }
+      if (mode === "emi") {
+        const months = Math.max(1, Math.round(Number(params.months || 12)));
+        const r = rate / 12 / 100;
+        const emi = r > 0 ? (amount * r * Math.pow(1 + r, months)) / (Math.pow(1 + r, months) - 1) : amount / months;
+        const total = emi * months;
+        return `Loan: ${fmt(amount)} (${rate}% p.a., ${months} mo) | EMI: ${fmt(emi)}/mo | Total Interest: ${fmt(total - amount)}`;
+      }
+      return "Supported modes: gst_add, gst_remove, discount, margin, emi.";
+    },
+  },
+
+  recall_all: {
+    description: "Hybrid BM25+recency search across saved memory facts, notes, projects, goals, and reminders.",
+    parameters: { query: "string" },
+    async execute(params, env) {
+      const q = String(params.query || "").trim();
+      if (!q) return "Kya search karna hai, keyword batayein.";
+      const [facts, notes, reminders, goals] = await Promise.all([
+        kvGetJson(env, "facts", []),
+        kvGetJson(env, "notes", []),
+        kvGetJson(env, "reminders", []),
+        kvGetJson(env, "goals", []),
+      ]);
+      const ownerId =
+        env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+      const projects = ownerId ? await kvGetJson(env, `proj_${ownerId}`, {}) : {};
+      const pool = [
+        ...facts.map((f) => ({ kind: "Fact", text: factText(f), ts: factTs(f) })),
+        ...notes.map((n) => ({ kind: "Note", text: `${n.title}: ${n.content}`, ts: n.updatedAt || 0 })),
+        ...reminders.map((r) => ({ kind: "Reminder", text: `${r.text} (${formatIstReadable(r.dueMs)})`, ts: r.createdAt || 0 })),
+        ...goals.map((g) => ({ kind: "Goal", text: `${g.title}: ${(g.steps || []).map((s) => s.text).join("; ")}`, ts: g.updatedAt || 0 })),
+        ...Object.entries(projects).map(([k, v]) => ({ kind: "Project", text: `${k}: ${v}`, ts: Date.now() })),
+      ];
+      const top = rankMemories(pool, q, 6);
+      if (!top.length) return `"${q}" ke liye memory/notes/projects mein kuch nahi mila.`;
+      return top.map((item, i) => `${i + 1}. [${item.kind}] ${item.text}`).join("\n");
+    },
+  },
+
+  draft_whatsapp_link: {
+    description: "Draft a polite Hinglish WhatsApp business message with a manual click-to-send wa.me link (never auto-sends).",
+    parameters: { phone: "optional phone digits (Indian 10-digit or with 91)", message: "message text" },
+    async execute(params) {
+      const msg = String(params.message || "").trim();
+      if (!msg) return "WhatsApp message text batayein.";
+      let digits = String(params.phone || "").replace(/\D/g, "");
+      if (digits.length === 10) digits = "91" + digits;
+      const link = digits.length >= 11
+        ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`
+        : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+      return `Draft ready (manual tap karke hi send hoga):\n"${msg}"\nSend Link: ${link}`;
+    },
+  },
 };
 
 // -------------------- WORKER ENTRYPOINTS --------------------
@@ -570,7 +660,7 @@ export default {
       }
 
       if (path === "/models-check" && request.method === "GET") {
-        if (!isAuthorizedLax(request, env)) {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
         }
         const out = { groq_models: [], gemini_models: [], errors: {} };
@@ -589,8 +679,11 @@ export default {
         if (env.GEMINI_API_KEY) {
           try {
             const r = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-              { signal: AbortSignal.timeout(10000) }
+              "https://generativelanguage.googleapis.com/v1beta/models",
+              {
+                headers: { "x-goog-api-key": env.GEMINI_API_KEY },
+                signal: AbortSignal.timeout(10000),
+              }
             );
             const d = await r.json();
             out.gemini_models = (d.models || [])
@@ -605,7 +698,7 @@ export default {
       }
 
       if (path === "/setup-webhook" && request.method === "POST") {
-        if (!isAuthorizedLax(request, env)) {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
         }
         if (!env.TELEGRAM_BOT_TOKEN) {
@@ -626,14 +719,19 @@ export default {
         return jsonRes({ ok: Boolean(tgData.ok), webhook_url: webhookUrl, telegram: tgData });
       }
 
-      if ((path === "/telegram" || path === "/") && request.method === "POST") {
-        if (env.TELEGRAM_SECRET && path === "/telegram") {
+      if (path === "/telegram" && request.method === "POST") {
+        if (env.TELEGRAM_SECRET) {
           const got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
-          if (!timingSafeEqual(got, env.TELEGRAM_SECRET)) {
+          if (!(await timingSafeEqualHash(got, env.TELEGRAM_SECRET))) {
             return new Response("Forbidden", { status: 403 });
           }
         }
-        const update = await request.json();
+        let update;
+        try {
+          update = await request.json();
+        } catch {
+          return jsonRes({ ok: false, error: "Invalid JSON" }, 400);
+        }
 
         // Speaker button callback handler
         if (update.callback_query) {
@@ -663,10 +761,15 @@ export default {
       }
 
       if (path === "/lax" && request.method === "POST") {
-        if (!isAuthorizedLax(request, env)) {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
         }
-        const body = await request.json();
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonRes({ ok: false, reply: "Invalid JSON payload." }, 400);
+        }
         const message = String(body.message || "").trim();
         const uiTree = Array.isArray(body.ui_tree) ? body.ui_tree : [];
 
@@ -675,7 +778,11 @@ export default {
         }
 
         if (uiTree.length > 0) {
-          const step = await planUiStep(env, message, uiTree, body.step || 1);
+          const step = await planUiStep(env, message, uiTree, body.step || 1, {
+            pkg: String(body.pkg || ""),
+            history: Array.isArray(body.history) ? body.history.slice(-6) : [],
+            stuckWarning: String(body.stuck_warning || ""),
+          });
           return jsonRes({ ok: true, route: "ui_step", ...step });
         }
 
@@ -684,18 +791,27 @@ export default {
       }
 
       if (path === "/tts" && request.method === "POST") {
-        if (!isAuthorizedLax(request, env)) {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
         }
-        const body = await request.json();
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonRes({ ok: false, error: "Invalid JSON" }, 400);
+        }
         const text = String(body.text || "").trim();
         const voiceStyle = String(body.voice || "").trim();
         if (!text) return jsonRes({ ok: false, error: "Empty text" }, 400);
-        const wavBytes = await synthesizeGeminiWav(env, text, voiceStyle);
-        if (!wavBytes) return jsonRes({ ok: false, error: "Gemini TTS unavailable" }, 502);
-        return new Response(wavBytes, {
+        const ttsOut = await synthesizeGeminiWav(env, text, voiceStyle);
+        if (!ttsOut || !ttsOut.bytes) return jsonRes({ ok: false, error: "Gemini TTS unavailable" }, 502);
+        return new Response(ttsOut.bytes, {
           status: 200,
-          headers: { "Content-Type": "audio/wav", "Cache-Control": "no-store" },
+          headers: {
+            "Content-Type": "audio/wav",
+            "Cache-Control": "no-store",
+            "X-TTS-Cache": ttsOut.cacheStatus || "MISS",
+          },
         });
       }
 
@@ -704,7 +820,7 @@ export default {
       }
 
       if (path === "/cron-test" && request.method === "POST") {
-        if (!isAuthorizedLax(request, env)) {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
         }
         const count = await runScheduled(env);
@@ -724,18 +840,61 @@ export default {
 
 // -------------------- ZERO-LLM INSTANT FAST-PATH --------------------
 async function tryInstantFastPath(env, userText, channel) {
-  const low = String(userText || "").trim().toLowerCase();
-  if (!low || low.length > 60) return null;
+  const low = String(userText || "").trim().toLowerCase().replace(/[.!?।]+$/g, "").trim();
+  if (!low || low.length > 64) return null;
 
-  if (/\bphotopea\b/.test(low) && !/(kaise|kya|review|price|vs|error)/i.test(low)) {
+  // Deterministic safety block for piracy/CAPTCHA bypass requests
+  if (/(pirat|torrent|cracked apk|mod apk|captcha bypass|turnstile bypass|bypass captcha)/i.test(low)) {
+    return {
+      route: "safety_refusal",
+      reply: "Main piracy/mod APK ya CAPTCHA bypass nahi kar sakta. Official apps (YouTube, JioHotstar, Netflix, Prime Video, Play Store) ke liye madad kar sakta hoon.",
+      action: "none",
+    };
+  }
+
+  if (/\bphotopea\b/.test(low) && !/(kaise|kya|review|price|vs|error|alternative|download|apk|tutorial|login|free)/i.test(low)) {
     const out = await TOOLS.open_photopea.execute({}, env, channel);
     return typeof out === "object"
       ? { route: "fast_path", reply: out.reply, action: out.action, url: out.url }
       : { route: "fast_path", reply: String(out), action: "none" };
   }
 
-  if (/(latest apk|apk status|build status|latest build)/i.test(low)) {
+  if (/(latest apk|apk status|build status|latest build)/i.test(low) && !/(whatsapp|instagram|youtube|mod|chrome|telegram|download\s+\w+\s+apk)/i.test(low)) {
     return { route: "fast_path", reply: await TOOLS.get_latest_apk.execute({}, env, channel), action: "none" };
+  }
+
+  // Zero-LLM IST Time / Date
+  if (/^(time kya hai|kya time hua|abhi time|current time|time batao|samay kya)$/i.test(low)) {
+    return { route: "fast_path", reply: `Abhi IST time hai: ${formatIstReadable(Date.now())}.`, action: "none" };
+  }
+  if (/^(aaj date|aaj ki date|aaj kya date hai|today date|aaj ka din|date batao)$/i.test(low)) {
+    return { route: "fast_path", reply: `Aaj ki IST date: ${getIstNowString().slice(0, 10)}.`, action: "none" };
+  }
+
+  // Zero-LLM Safe Arithmetic (strict regex parser — NO eval)
+  const mathMatch = low.match(/^(?:calc|calculate|kitna hua)?\s*(\d+(?:\.\d+)?)\s*([+\-*x×/])\s*(\d+(?:\.\d+)?)\s*(?:kitna|kya)?$/i);
+  if (mathMatch) {
+    const a = Number(mathMatch[1]);
+    const op = mathMatch[2].toLowerCase();
+    const b = Number(mathMatch[3]);
+    let res = NaN;
+    if (op === "+") res = a + b;
+    else if (op === "-") res = a - b;
+    else if (op === "*" || op === "x" || op === "×") res = a * b;
+    else if (op === "/" && b !== 0) res = a / b;
+    if (Number.isFinite(res)) {
+      const out = Math.round(res * 1000) / 1000;
+      return { route: "fast_path", reply: `Jawab: ${out.toLocaleString("en-IN")}.`, action: "none" };
+    }
+  }
+
+  // Zero-LLM Lax direct nav shortcuts
+  if (channel === "lax") {
+    if (/^(home|home screen|home jao)$/i.test(low)) return { route: "fast_path", reply: "Home screen par ja raha hoon.", action: "home" };
+    if (/^(back|back jao|go back|piche jao)$/i.test(low)) return { route: "fast_path", reply: "Peeche ja raha hoon.", action: "back" };
+    if (/^(recents|recent apps|app switcher)$/i.test(low)) return { route: "fast_path", reply: "Recent apps khol raha hoon.", action: "recents" };
+    if (/^(scroll down|neeche scroll|niche scroll)$/i.test(low)) return { route: "fast_path", reply: "Neeche scroll kar diya.", action: "scroll_down" };
+    if (/^(scroll up|upar scroll)$/i.test(low)) return { route: "fast_path", reply: "Upar scroll kar diya.", action: "scroll_up" };
   }
 
   if (/^(list reminders|reminders dikhao|mere reminders|all reminders|pending reminders)$/i.test(low)) {
@@ -839,7 +998,7 @@ async function handleTelegramUpdate(env, ctx, message) {
       const projEntries = Object.entries(projects);
       const parts = [];
       if (facts.length) {
-        parts.push(`🧠 **Saved Memory Facts:**\n${facts.map((f) => `• ${f}`).join("\n")}`);
+        parts.push(`🧠 **Saved Memory Facts:**\n${facts.map((f) => `• ${factText(f)}`).join("\n")}`);
       }
       if (projEntries.length) {
         parts.push(
@@ -1012,7 +1171,7 @@ async function handleTelegramUpdate(env, ctx, message) {
   }
 }
 
-// -------------------- CORE ROUTER + MEMORY --------------------
+// -------------------- CORE ROUTER + HYBRID MEMORY --------------------
 async function processCommand(env, ctx, userText, channel) {
   // 1) Zero-LLM Instant Fast-Path
   const fastHit = await tryInstantFastPath(env, userText, channel);
@@ -1037,7 +1196,15 @@ async function processCommand(env, ctx, userText, channel) {
   const history = await kvGetJson(env, histKey, []);
   const promptSkills = await getPromptSkills(env);
 
-  // Compact headers ONLY in router prompt (~70% fewer tokens = faster routing)
+  // Hybrid BM25 + recency ranked memory (replaces blind slice(-15))
+  const rankedFacts = rankMemories(
+    facts.map((f) => ({ text: factText(f), ts: factTs(f) })),
+    userText,
+    10
+  );
+  const memoryBlock = rankedFacts.length ? rankedFacts.map((m) => m.text).join(" | ") : "none";
+
+  // Compact headers ONLY in router prompt — STATIC prefix FIRST for Groq automatic prefix caching
   const toolDocs = Object.entries(TOOLS)
     .map(([name, t]) => `- ${name}: ${t.description} ${JSON.stringify(t.parameters)}`)
     .join("\n");
@@ -1051,8 +1218,6 @@ async function processCommand(env, ctx, userText, channel) {
     );
 
   const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, short, warm Hinglish reply do (no markdown tables, TTS-friendly). Channel lax par reply hamesha ultra-short rakho (1-2 chhote Hinglish sentences, max 25 words) taaki voice turant bole.
-IST: ${getIstNowString()} | Channel: ${channel}
-Memory: ${facts.length ? facts.slice(-15).join(" | ") : "none"}
 
 Tools (route="tool_call"):
 ${toolDocs}
@@ -1077,14 +1242,15 @@ STRICT JSON only:
 Routing:
 - Quick chat -> chat_fast
 - Coding, detailed plan, live price/review/reel/ideas/OTT -> chat_deep
-- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk -> tool_call
+- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk/gst_margin_calc/recall_all/draft_whatsapp_link -> tool_call
 - Open app/website/scroll/screen automation -> device_action`;
 
   const recentText = history
     .slice(-MAX_HISTORY)
     .map((m) => `${m.role}: ${m.text}`)
     .join("\n");
-  const routerPrompt = `${recentText ? "Recent:\n" + recentText + "\n\n" : ""}User: ${userText}`;
+  // Dynamic context placed in user tail so system prompt prefix stays cacheable
+  const routerPrompt = `IST: ${getIstNowString()} | Channel: ${channel}\nMemory: ${memoryBlock}\n${recentText ? "Recent:\n" + recentText + "\n\n" : ""}User: ${userText}`;
 
   const raw = await callSmartLlm(env, "groq", routerSystem, routerPrompt, true);
   const parsed = extractJson(raw) || { route: "chat_fast", reply: raw };
@@ -1104,12 +1270,11 @@ Routing:
   };
 
   if (parsed.route === "chat_deep" || (parsed.route === "chat_fast" && needsLiveSearch)) {
-    const fullSkillInstructions = Object.entries(promptSkills)
+    const matchedSkills = selectTopSkills(promptSkills, userText, 2);
+    const fullSkillInstructions = matchedSkills
       .map(([n, s]) => `- [${n}] (${s.trigger}): ${String(s.prompt).slice(0, 400)}`)
       .join("\n");
-    const deepSys = `Tum Mitra/Lax ho. Clear, accurate, grounded Hinglish mein concise points mein jawab do. No markdown tables or ### headings.
-User memory: ${facts.join("; ") || "none"}
-Active Prompt Skills:\n${fullSkillInstructions}`;
+    const deepSys = `Tum Mitra/Lax ho. Clear, accurate, grounded Hinglish mein concise points mein jawab do. No markdown tables or ### headings.${fullSkillInstructions ? "\nActive Prompt Skills:\n" + fullSkillInstructions : ""}`;
     output.route = "chat_deep";
     output.reply = await callSmartLlm(env, "gemini", deepSys, routerPrompt, false, needsLiveSearch);
   } else if (parsed.route === "tool_call" && parsed.tool_name && TOOLS[parsed.tool_name]) {
@@ -1123,27 +1288,32 @@ Active Prompt Skills:\n${fullSkillInstructions}`;
     }
   } else if (parsed.route === "device_action") {
     output.action = parsed.action || "none";
-    if (
+    if (output.action === "open_photopea") {
+      output.action = "open_url";
+      output.url = "https://www.photopea.com/";
+    } else if (output.action === "open_url" || output.action === "open_url_and_act") {
+      if (!isSafePublicUrl(output.url)) {
+        output.reply = "Safety ke liye sirf valid public http/https website open ki ja sakti hai.";
+        output.action = "none";
+        output.url = "";
+        output.continue_loop = false;
+      } else if (channel === "telegram") {
+        output.reply = `${output.reply}\nLink: ${output.url}\n(Auto-navigation ke liye Lax AI par bolein.)`;
+        output.action = "none";
+        output.continue_loop = false;
+      } else if (output.action === "open_url_and_act") {
+        output.target_text = parsed.target_text || userText;
+        output.continue_loop = true;
+      }
+    } else if (
       channel === "telegram" &&
-      output.action !== "open_photopea" &&
-      output.action !== "open_url" &&
-      output.action !== "open_url_and_act"
+      output.action !== "none"
     ) {
       output.reply = "Yeh phone action hai — isse apne Lax AI app par bolein.";
       output.action = "none";
-    } else if (output.action === "open_photopea") {
-      output.action = "open_url";
-      output.url = "https://www.photopea.com/";
     } else if (output.action === "read_screen") {
       output.target_text = parsed.target_text || userText;
       output.continue_loop = true;
-    } else if (output.action === "open_url_and_act") {
-      output.target_text = parsed.target_text || userText;
-      output.continue_loop = channel === "lax";
-      if (channel === "telegram") {
-        output.reply = `${output.reply}\nLink: ${output.url}\n(Auto-navigation ke liye Lax AI par bolein.)`;
-        output.action = "none";
-      }
     } else if (output.action === "open_app_and_act") {
       output.text = parsed.text || userText;
       output.continue_loop = true;
@@ -1157,7 +1327,10 @@ Active Prompt Skills:\n${fullSkillInstructions}`;
   ].slice(-MAX_HISTORY);
   ctx.waitUntil(kvPutJson(env, histKey, nextHist));
 
-  if (userText.length >= 14 && !/^(hi|hello|haan|ok|okay|thanks|shukriya|bye)/i.test(userText)) {
+  // Gate background fact extraction: skip greetings, short cmds, and sensitive financial/auth text
+  const isSensitive = /\b(otp|pin|password|cvv|bank|upi|account|card number|ifsc|aadhaar|pan)\b/i.test(userText);
+  const looksMemorable = /(mera|meri|mere|main|hum|shop|store|project|yaad|prefer|hamesha|kabhi|naam|number|timing|rule|pasand|rehta|kaam|business|margin|supplier|favourite|favorite)/i.test(userText);
+  if (userText.length >= 16 && !isSensitive && looksMemorable && !/^(hi|hello|haan|ok|okay|thanks|shukriya|bye)/i.test(userText)) {
     ctx.waitUntil(extractAndSaveFacts(env, userText, output.reply, facts));
   }
 
@@ -1165,17 +1338,39 @@ Active Prompt Skills:\n${fullSkillInstructions}`;
 }
 
 // -------------------- APPAGENT-LITE UI TREE PLANNER --------------------
-async function planUiStep(env, goal, uiTree, stepNum) {
-  const compactTree = JSON.stringify(uiTree.slice(0, 45));
-  const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes JSON se next single best step decide karo.
+async function planUiStep(env, goal, uiTree, stepNum, meta = {}) {
+  const nodes = uiTree.slice(0, 45);
+  // Deterministic sensitive-screen safety stop before calling LLM
+  const joinedText = nodes.map((n) => `${n.text || ""} ${n.desc || ""} ${n.t || ""}`).join(" ").toLowerCase();
+  if (/(enter upi pin|upi pin|enter otp|verify you are human|recaptcha|hcaptcha|security check|enter cvv)/i.test(joinedText)) {
+    return {
+      reply: "Sensitive screen (PIN/OTP/CAPTCHA) dikh rahi hai — aap khud complete karein.",
+      action: "done",
+      target_id: "",
+      target_text: "",
+      x: 0,
+      y: 0,
+      text: "",
+      continue_loop: false,
+    };
+  }
+
+  const compactTree = JSON.stringify(nodes);
+  const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes se next single best step decide karo.
 Available actions: tap | input | scroll_down | scroll_up | back | home | done
 Return STRICT JSON only:
 {"reply":"short Hinglish status (max 8 words)","action":"tap|input|scroll_down|scroll_up|back|home|done","target_id":"","target_text":"","x":0,"y":0,"text":"","continue_loop":true}
 Rules:
 - Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
+- Same failed button ko dobara tap mat karo; agar stuck_warning ho toh scroll, back, ya dusra element try karo.
 - Node ke cx, cy ko x, y mein daalo jab action="tap" ho.`;
 
-  const prompt = `Goal: ${goal}\nStep: ${stepNum}/8\nNodes: ${compactTree}`;
+  const histBlock = Array.isArray(meta.history) && meta.history.length
+    ? `\nRecent steps:\n${meta.history.join("\n")}`
+    : "";
+  const warnBlock = meta.stuckWarning ? `\nWARNING: ${meta.stuckWarning}` : "";
+  const pkgBlock = meta.pkg ? `\nApp: ${meta.pkg}` : "";
+  const prompt = `Goal: ${goal}\nStep: ${stepNum}/8${pkgBlock}${histBlock}${warnBlock}\nNodes: ${compactTree}`;
   const raw = await callSmartLlm(env, "groq", sys, prompt, true);
   const parsed = extractJson(raw);
   if (!parsed) {
@@ -1206,19 +1401,25 @@ Rules:
 async function extractAndSaveFacts(env, userText, replyText, existingFacts) {
   try {
     if (!env.MITRA_KV) return;
-    const sys = `Conversation se sirf permanent, useful user facts nikalo (preferences, ongoing projects, shop details, rules, important names). Temporary greetings ya sawal mat nikalo. Return STRICT JSON: {"facts":["short fact 1"]}`;
-    const prompt = `Existing: ${JSON.stringify(existingFacts.slice(-20))}\nUser: ${userText}\nAssistant: ${replyText}`;
+    const existingList = existingFacts.map((f) => factText(f));
+    const sys = `Conversation se sirf permanent, useful user facts nikalo (preferences, ongoing projects, shop details, rules, important names). OTP/PIN/password/bank/UPI kabhi save mat karo. Return STRICT JSON: {"facts":["short fact 1"]}`;
+    const prompt = `Existing: ${JSON.stringify(existingList.slice(-20))}\nUser: ${userText}\nAssistant: ${replyText}`;
     const raw = await callSmartLlm(env, "groq", sys, prompt, true);
     const parsed = extractJson(raw);
     const found = Array.isArray(parsed?.facts) ? parsed.facts : [];
     if (!found.length) return;
 
-    const existingLower = new Set(existingFacts.map((f) => f.toLowerCase()));
+    const existingLower = new Set(existingList.map((f) => f.toLowerCase()));
     const merged = [...existingFacts];
+    const now = Date.now();
     for (const f of found) {
       const clean = String(f).trim();
-      if (clean.length > 5 && !existingLower.has(clean.toLowerCase())) {
-        merged.push(clean);
+      if (
+        clean.length > 5 &&
+        !/\b(otp|pin|password|cvv|bank|upi|account)\b/i.test(clean) &&
+        !existingLower.has(clean.toLowerCase())
+      ) {
+        merged.push({ text: clean, ts: now });
         existingLower.add(clean.toLowerCase());
       }
     }
@@ -1237,7 +1438,7 @@ async function handleGithubWebhook(request, env) {
   const ghSig = request.headers.get("X-Hub-Signature-256") || "";
 
   let authorized = false;
-  if (env.LAX_API_KEY && simpleToken && timingSafeEqual(simpleToken, env.LAX_API_KEY)) {
+  if (env.LAX_API_KEY && simpleToken && (await timingSafeEqualHash(simpleToken, env.LAX_API_KEY))) {
     authorized = true;
   } else if (env.GITHUB_WEBHOOK_SECRET && ghSig) {
     authorized = await verifyGithubSignature(env.GITHUB_WEBHOOK_SECRET, rawBody, ghSig);
@@ -1246,7 +1447,12 @@ async function handleGithubWebhook(request, env) {
     return jsonRes({ ok: false, error: "Unauthorized webhook" }, 401);
   }
 
-  const payload = JSON.parse(rawBody || "{}");
+  let payload = {};
+  try {
+    payload = JSON.parse(rawBody || "{}");
+  } catch {
+    return jsonRes({ ok: false, error: "Invalid JSON" }, 400);
+  }
   let info = null;
   let alertText = "";
 
@@ -1299,18 +1505,20 @@ async function runScheduled(env) {
   const istNowMinutes = istHour * 60 + istMin;
   const istDayName = DAY_NAMES[istDate.getUTCDay()];
 
-  // 1) One-time reminders
+  // 1) One-time reminders (persist remaining immediately per sent item to prevent duplicate re-fires on crash)
   const list = await kvGetJson(env, "reminders", []);
   const due = list.filter((r) => r.dueMs <= now);
-  const remaining = list.filter((r) => r.dueMs > now);
+  let remaining = list.filter((r) => r.dueMs > now);
 
   let sent = 0;
-  for (const r of due) {
-    await sendTelegram(env, targetChatId, `⏰ **Reminder:** ${r.text}`, true);
-    sent++;
-  }
-  if (due.length > 0) {
-    await kvPutJson(env, "reminders", remaining);
+  for (let i = 0; i < due.length; i++) {
+    const r = due[i];
+    const ok = await sendTelegram(env, targetChatId, `⏰ **Reminder:** ${r.text}`, true);
+    if (ok) {
+      sent++;
+      const unsentDue = due.slice(i + 1);
+      await kvPutJson(env, "reminders", [...remaining, ...unsentDue]);
+    }
   }
 
   // 2) Recurring routines (5-min window + daily dedupe)
@@ -1453,7 +1661,7 @@ async function callGroq(env, systemPrompt, userPrompt, jsonMode) {
 
 async function callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch = false, inlineFile = null) {
   const model = env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const userParts = inlineFile ? [{ text: userPrompt }, { inline_data: inlineFile }] : [{ text: userPrompt }];
   const body = {
     system_instruction: { parts: [{ text: systemPrompt }] },
@@ -1467,7 +1675,10 @@ async function callGemini(env, systemPrompt, userPrompt, jsonMode, useSearch = f
 
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": env.GEMINI_API_KEY,
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(20000),
   });
@@ -1551,7 +1762,7 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
     const cached = await caches.default.match(cacheKey);
     if (cached) {
       const ab = await cached.arrayBuffer();
-      if (ab.byteLength > 44) return new Uint8Array(ab);
+      if (ab.byteLength > 44) return { bytes: new Uint8Array(ab), cacheStatus: "HIT" };
     }
   } catch {
     // ignore cache read errors
@@ -1570,10 +1781,13 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
         ? { voice: voiceName }
         : { prebuiltVoiceConfig: { voiceName } };
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY,
+          },
           body: JSON.stringify({
             contents: [{ parts: [{ text: speechText }] }],
             generationConfig: {
@@ -1586,7 +1800,14 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
       );
       if (!res.ok) continue;
       const data = await res.json();
-      const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      let inline = null;
+      for (const p of parts) {
+        if (p?.inlineData?.data) {
+          inline = p.inlineData;
+          break;
+        }
+      }
       const b64 = inline?.data;
       if (!b64) continue;
       const bytes = base64ToUint8Array(b64);
@@ -1618,7 +1839,7 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
       } catch {
         // ignore cache write errors
       }
-      return wavBytes;
+      return { bytes: wavBytes, cacheStatus: "MISS" };
     } catch {
       // try next model
     }
@@ -1631,7 +1852,8 @@ async function sendVoiceReply(env, chatId, rawText) {
   if (!speechText || speechText.length < 2) return;
 
   await sendAction(env, chatId, "record_voice");
-  let audioBytes = await synthesizeGeminiWav(env, rawText, env.GEMINI_VOICE || "Puck");
+  const ttsRes = await synthesizeGeminiWav(env, rawText, env.GEMINI_VOICE || "Puck");
+  let audioBytes = ttsRes?.bytes || null;
   let mimeType = "audio/wav";
   let fileName = "mitra.wav";
 
@@ -1790,10 +2012,117 @@ async function fetchPageHash(url) {
   return `${(hash >>> 0).toString(16)}_${clean.length}`;
 }
 
-function isAuthorizedLax(request, env) {
-  if (!env.LAX_API_KEY) return true;
+// -------------------- HYBRID MEMORY (BM25-LITE + RECENCY) & SECURITY HELPERS --------------------
+const HINGLISH_STOP = new Set([
+  "hai", "hain", "ho", "tha", "the", "thi", "ka", "ki", "ke", "ko", "me", "mein", "par", "pe",
+  "se", "ne", "or", "aur", "ya", "kya", "kaise", "kab", "kahan", "kyon", "kyu", "batao", "karo",
+  "karde", "kardo", "please", "sir", "ji", "mera", "meri", "mere", "main", "mujhe", "muje", "ye",
+  "yeh", "wo", "woh", "ek", "is", "us", "to", "bhi", "nahi", "na", "and", "for", "with", "that",
+  "this", "from", "you", "your", "are", "was", "have", "has", "can", "will", "not", "but",
+]);
+
+function factText(f) {
+  return typeof f === "string" ? f : String(f?.text || "");
+}
+
+function factTs(f) {
+  return typeof f === "object" && f && Number(f.ts) > 0 ? Number(f.ts) : 0;
+}
+
+function tokenizeQuery(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097f]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !HINGLISH_STOP.has(w));
+}
+
+function rankMemories(items, query, topK = 10) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const qTokens = tokenizeQuery(query);
+  if (!qTokens.length) return items.slice(-topK);
+  const docs = items.map((it) => tokenizeQuery(it.text));
+  const N = docs.length;
+  const avgdl = docs.reduce((a, d) => a + d.length, 0) / Math.max(1, N);
+  const df = new Map();
+  for (const t of new Set(qTokens)) {
+    let count = 0;
+    for (const d of docs) if (d.includes(t)) count++;
+    df.set(t, count);
+  }
+  const now = Date.now();
+  const scored = items.map((item, idx) => {
+    const d = docs[idx];
+    const dl = d.length || 1;
+    let bm25 = 0;
+    for (const t of qTokens) {
+      let tf = 0;
+      for (const w of d) if (w === t) tf++;
+      if (!tf) continue;
+      const docFreq = df.get(t) || 0;
+      const idf = Math.log((N - docFreq + 0.5) / (docFreq + 0.5) + 1);
+      bm25 += idf * ((tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / Math.max(1, avgdl)))));
+    }
+    const ageDays = item.ts ? Math.max(0, (now - item.ts) / 86400000) : 30;
+    const recency = 0.65 + 0.35 * Math.exp((-Math.LN2 / 30) * ageDays);
+    return { item, score: bm25 * recency };
+  });
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .filter((s, i) => s.score > 0 || i < 3)
+    .slice(0, topK)
+    .map((s) => s.item);
+}
+
+function selectTopSkills(promptSkills, userText, max = 2) {
+  const entries = Object.entries(promptSkills || {});
+  const qTokens = new Set(tokenizeQuery(userText));
+  if (!qTokens.size) return [];
+  const scored = entries.map(([name, skill]) => {
+    const hay = tokenizeQuery(`${name.replace(/[-_]/g, " ")} ${skill?.trigger || ""}`);
+    let score = 0;
+    for (const t of hay) if (qTokens.has(t)) score++;
+    return { entry: [name, skill], score };
+  });
+  return scored
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map((s) => s.entry);
+}
+
+function isSafePublicUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    const host = u.hostname.toLowerCase();
+    if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)) return false;
+    if (host === "::1" || host.startsWith("[::1]") || host.startsWith("[fc") || host.startsWith("[fd") || host.startsWith("[fe80")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isAuthorizedLaxAsync(request, env) {
+  // FAIL CLOSED when secret is unset
+  if (!env.LAX_API_KEY) return false;
   const auth = request.headers.get("Authorization") || "";
-  return timingSafeEqual(auth, `Bearer ${env.LAX_API_KEY}`);
+  return timingSafeEqualHash(auth, `Bearer ${env.LAX_API_KEY}`);
+}
+
+async function timingSafeEqualHash(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a || ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b || ""))),
+  ]);
+  const ua = new Uint8Array(ha);
+  const ub = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < ua.length; i++) diff |= ua[i] ^ ub[i];
+  return diff === 0;
 }
 
 async function getPromptSkills(env) {
@@ -1829,39 +2158,48 @@ function cleanTextForSpeech(text) {
 }
 
 async function sendTelegram(env, chatId, text, withSpeaker = false) {
-  if (!env.TELEGRAM_BOT_TOKEN) return;
+  if (!env.TELEGRAM_BOT_TOKEN) return false;
   const full = String(text || "Done.");
   const chunks = [];
   for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
+  let allOk = true;
   for (let idx = 0; idx < chunks.length; idx++) {
     const isLast = idx === chunks.length - 1;
     const replyMarkup =
       withSpeaker && isLast
         ? { inline_keyboard: [[{ text: "🔊 Suno", callback_data: "speak" }]] }
         : undefined;
-    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: formatForTelegram(chunks[idx]),
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-      }),
-    });
-    if (!res.ok) {
-      await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: chatId,
-          text: chunks[idx].replace(/[*#`]/g, "").slice(0, 3950),
+          text: formatForTelegram(chunks[idx]),
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
           ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
         }),
+        signal: AbortSignal.timeout(10000),
       });
+      if (!res.ok) {
+        const fb = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: chunks[idx].replace(/[*#`]/g, "").slice(0, 3950),
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!fb.ok) allOk = false;
+      }
+    } catch {
+      allOk = false;
     }
   }
+  return allOk;
 }
 
 async function answerCallback(env, callbackQueryId, text = "") {
