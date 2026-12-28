@@ -4,7 +4,7 @@
  * 1. Zero-LLM Instant Fast-Path + Smart Model Router (Groq gpt-oss-20b fast / Gemini deep / FreeLLM fallback + Live Search)
  * 2. Mem0-style Auto Fact-Extraction Shared Memory + Permanent Projects (Cloudflare KV)
  * 3. AppAgent-lite UI Tree Planner (/lax, max 8 steps, legit open_url_and_act / open_app_and_act, pauses before sensitive actions)
- * 4. 17 Plug-and-Play Skills Registry (TOOLS) + 8 Built-in Prompt Skills + GitHub SKILL.md Installer
+ * 4. 22 Plug-and-Play Skills Registry (TOOLS) + 8 Built-in Prompt Skills + GitHub SKILL.md Installer
  * 5. n8n-style GitHub Webhook + IST Cron Reminders/Routines/Page Watchers/Daily Briefing + Khoj Knowledge Fetch
  * 6. Preserved Telegram Voice STT (Groq Whisper), Suno TTS (Gemini Puck + Google fallback), Photo/PDF Vision
  */
@@ -622,6 +622,192 @@ const TOOLS = {
       return `Draft ready (manual tap karke hi send hoga):\n"${msg}"\nSend Link: ${link}`;
     },
   },
+
+  live_weather: {
+    description: "Get live weather, temperature, rain chance, and forecast for any Indian or global city (free Open-Meteo API).",
+    parameters: { city: "city name (e.g. Mumbai, Jaipur, Surat, Delhi)" },
+    async execute(params) {
+      const city = String(params.city || "Mumbai").trim() || "Mumbai";
+      try {
+        const geoRes = await fetch(
+          `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`,
+          { signal: AbortSignal.timeout(8000) }
+        );
+        if (!geoRes.ok) return `Weather city search fail hua (${geoRes.status}).`;
+        const geo = await geoRes.json();
+        const loc = geo?.results?.[0];
+        if (!loc) return `"${city}" city nahi mili — sahi spelling batayein.`;
+        const wxRes = await fetch(
+          `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia/Kolkata&forecast_days=1`,
+          { signal: AbortSignal.timeout(8000) }
+        );
+        if (!wxRes.ok) return `Weather data load nahi hua (${wxRes.status}).`;
+        const wx = await wxRes.json();
+        const cur = wx?.current || {};
+        const daily = wx?.daily || {};
+        const code = Number(cur.weather_code ?? -1);
+        const desc =
+          code === 0 ? "Saaf aasmaan"
+          : code <= 3 ? "Halke baadal"
+          : code <= 48 ? "Dhundh/Fog"
+          : code <= 67 ? "Baarish"
+          : code <= 77 ? "Barf"
+          : code <= 82 ? "Tez baarish"
+          : code >= 95 ? "Aandhi-toofan"
+          : "Normal mausam";
+        const hi = daily.temperature_2m_max?.[0] ?? "-";
+        const lo = daily.temperature_2m_min?.[0] ?? "-";
+        const rain = daily.precipitation_probability_max?.[0] ?? 0;
+        return `${loc.name}${loc.admin1 ? ", " + loc.admin1 : ""}: ${cur.temperature_2m}°C (${desc}), feels ${cur.apparent_temperature}°C. Aaj High ${hi}°C / Low ${lo}°C, rain chance ${rain}%, humidity ${cur.relative_humidity_2m}%, wind ${cur.wind_speed_10m} km/h.`;
+      } catch (err) {
+        return `Weather fetch error: ${String(err?.message || err)}`;
+      }
+    },
+  },
+
+  live_news_india: {
+    description: "Fetch top 5 live India breaking news headlines (or by topic: tech, business, cricket, finance, bollywood).",
+    parameters: { topic: "optional topic keyword (leave empty for top India news)" },
+    async execute(params) {
+      const topic = String(params.topic || "").trim();
+      const rssUrl = topic
+        ? `https://news.google.com/rss/search?q=${encodeURIComponent(topic)}&hl=en-IN&gl=IN&ceid=IN:en`
+        : "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en";
+      try {
+        const res = await fetch(rssUrl, {
+          headers: { "User-Agent": "Mozilla/5.0 (Mitra-Worker)" },
+          signal: AbortSignal.timeout(9000),
+        });
+        if (!res.ok) return `News feed load nahi hua (HTTP ${res.status}).`;
+        const xml = await res.text();
+        const items = [];
+        const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+        let m;
+        while ((m = itemRegex.exec(xml)) !== null && items.length < 5) {
+          const titleM = m[1].match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+          if (!titleM) continue;
+          const clean = titleM[1]
+            .replace(/&amp;/g, "&")
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (clean) items.push(clean);
+        }
+        if (!items.length) return "Abhi koi matching news headline nahi mili.";
+        const header = topic ? `Top ${topic} News:` : "Aaj ki Top India Headlines:";
+        return `${header}\n` + items.map((t, i) => `${i + 1}. ${t}`).join("\n");
+      } catch (err) {
+        return `News fetch error: ${String(err?.message || err)}`;
+      }
+    },
+  },
+
+  currency_converter: {
+    description: "Convert currency live (USD, AED, EUR, GBP, CNY, etc. to INR or any currency).",
+    parameters: { amount: "number (default 1)", from: "3-letter code (default USD)", to: "3-letter code (default INR)" },
+    async execute(params) {
+      const amount = Number(params.amount || 1);
+      const from = String(params.from || "USD").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3) || "USD";
+      const to = String(params.to || "INR").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3) || "INR";
+      if (!Number.isFinite(amount) || amount <= 0) return "Valid positive amount dein.";
+      const cacheKey = `https://fx-cache.mitra.internal/${from}`;
+      let rates = null;
+      try {
+        const hit = await caches.default.match(cacheKey);
+        if (hit) rates = (await hit.json())?.rates || null;
+      } catch {
+        rates = null;
+      }
+      if (!rates) {
+        try {
+          const res = await fetch(`https://open.er-api.com/v6/latest/${from}`, {
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) return `Currency rate fetch fail hua (HTTP ${res.status}).`;
+          const data = await res.json();
+          rates = data?.rates || null;
+          if (rates) {
+            await caches.default.put(
+              cacheKey,
+              new Response(JSON.stringify({ rates }), {
+                headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" },
+              })
+            );
+          }
+        } catch (err) {
+          return `Currency error: ${String(err?.message || err)}`;
+        }
+      }
+      const rate = rates?.[to];
+      if (!rate) return `${from} se ${to} ka rate nahi mila.`;
+      const total = Math.round(amount * rate * 100) / 100;
+      return `${amount} ${from} = ${total.toLocaleString("en-IN")} ${to} (1 ${from} = ${Number(rate).toFixed(2)} ${to}).`;
+    },
+  },
+
+  youtube_video_summary: {
+    description: "Summarize a public YouTube video link (title, channel, and key takeaways in Hinglish).",
+    parameters: { url: "YouTube video URL (youtube.com or youtu.be)" },
+    async execute(params, env) {
+      const targetUrl = String(params.url || "").trim();
+      if (!isSafePublicUrl(targetUrl) || !/(youtube\.com|youtu\.be)/i.test(targetUrl)) {
+        return "Valid public YouTube URL dein (youtube.com ya youtu.be).";
+      }
+      let title = "";
+      let author = "";
+      let pageText = "";
+      try {
+        const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`, {
+          signal: AbortSignal.timeout(8000),
+        });
+        if (oe.ok) {
+          const meta = await oe.json();
+          title = String(meta?.title || "");
+          author = String(meta?.author_name || "");
+        }
+      } catch {
+        // continue to reader
+      }
+      try {
+        const jr = await fetch(`https://r.jina.ai/${encodeURIComponent(targetUrl)}`, {
+          headers: { "User-Agent": "Mitra-Worker" },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (jr.ok) pageText = (await jr.text()).slice(0, 10000);
+      } catch {
+        pageText = "";
+      }
+      if (!title && !pageText) return "YouTube video details abhi fetch nahi ho payin.";
+      const sys = "Tum Mitra ho. Diye gaye YouTube video metadata/content se 3-5 crisp Hinglish bullet takeaways do. Agar transcript missing ho toh title/description ke hisab se honestly batao.";
+      const prompt = `Title: ${title}\nChannel: ${author}\nURL: ${targetUrl}\nPage:\n${pageText}`;
+      return callSmartLlm(env, "groq", sys, prompt, false);
+    },
+  },
+
+  smart_translate_polish: {
+    description: "Translate or rewrite text into professional English, crisp Hinglish, Hindi, polite short reply, or email.",
+    parameters: {
+      text: "text to translate or polish",
+      mode: "english_pro | hinglish | hindi | short_reply | email",
+    },
+    async execute(params, env) {
+      const text = String(params.text || "").trim();
+      if (!text) return "Translate/polish karne ke liye text dein.";
+      const mode = String(params.mode || "english_pro").toLowerCase().trim();
+      const instructions = {
+        english_pro: "Rewrite/translate clearly into crisp, polite, natural professional English.",
+        hinglish: "Translate/rewrite into natural, friendly, short Hinglish (Roman Hindi).",
+        hindi: "Translate cleanly into simple, natural Hindi (Devanagari).",
+        short_reply: "Draft a crisp 1-2 line polite reply ready to send on WhatsApp/SMS.",
+        email: "Rewrite into a clean short professional email with Subject line + concise body.",
+      };
+      const sys = instructions[mode] || instructions.english_pro;
+      return callSmartLlm(env, "groq", sys + " Return only the final text, no extra chatter.", text.slice(0, 3000), false);
+    },
+  },
 };
 
 // -------------------- WORKER ENTRYPOINTS --------------------
@@ -861,6 +1047,18 @@ async function tryInstantFastPath(env, userText, channel) {
 
   if (/(latest apk|apk status|build status|latest build)/i.test(low) && !/(whatsapp|instagram|youtube|mod|chrome|telegram|download\s+\w+\s+apk)/i.test(low)) {
     return { route: "fast_path", reply: await TOOLS.get_latest_apk.execute({}, env, channel), action: "none" };
+  }
+
+  // Zero-LLM Live News fast-path
+  if (/^(aaj ki news|top news|breaking news|india news|latest news|news batao|khabar batao)$/i.test(low)) {
+    return { route: "fast_path", reply: await TOOLS.live_news_india.execute({}, env, channel), action: "none" };
+  }
+
+  // Zero-LLM Live Weather fast-path
+  const wxMatch = low.match(/^(?:mausam|weather)(?:\s+(?:batao|in|ka|ki|of))?\s*([a-zA-Z\s]{2,25})?$/i);
+  if (wxMatch) {
+    const rawCity = String(wxMatch[1] || "").replace(/\b(batao|kaisa|hai|aaj|ka|ki|in|of)\b/gi, "").trim();
+    return { route: "fast_path", reply: await TOOLS.live_weather.execute({ city: rawCity || "Mumbai" }, env, channel), action: "none" };
   }
 
   // Zero-LLM IST Time / Date
@@ -1231,7 +1429,7 @@ Phone Actions (route="device_action", sirf phone/lax par):
 - open_url_and_act (url = legit https URL, target_text = goal to do after opening page)
 - open_app_and_act (package_name optional, target_text = app name, text = goal after opening app)
 - read_screen (target_text = goal on current screen)
-- back / home / recents / scroll_down / scroll_up
+- back / home / recents / scroll_down / scroll_up / swipe_left / swipe_right / take_screenshot
 
 Safety Rules:
 - Piracy/illegal movie download sites ya CAPTCHA bypass kabhi mat open/assist karo. Movie/show ke liye official apps (YouTube, JioHotstar, Netflix, Prime Video, MX Player) ya Google Search use karo.
@@ -1242,7 +1440,7 @@ STRICT JSON only:
 Routing:
 - Quick chat -> chat_fast
 - Coding, detailed plan, live price/review/reel/ideas/OTT -> chat_deep
-- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk/gst_margin_calc/recall_all/draft_whatsapp_link -> tool_call
+- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk/gst_margin_calc/recall_all/draft_whatsapp_link/live_weather/live_news_india/currency_converter/youtube_video_summary/smart_translate_polish -> tool_call
 - Open app/website/scroll/screen automation -> device_action`;
 
   const recentText = history
@@ -1357,9 +1555,9 @@ async function planUiStep(env, goal, uiTree, stepNum, meta = {}) {
 
   const compactTree = JSON.stringify(nodes);
   const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes se next single best step decide karo.
-Available actions: tap | input | scroll_down | scroll_up | back | home | done
+Available actions: tap | input | scroll_down | scroll_up | swipe_left | swipe_right | long_press | take_screenshot | back | home | done
 Return STRICT JSON only:
-{"reply":"short Hinglish status (max 8 words)","action":"tap|input|scroll_down|scroll_up|back|home|done","target_id":"","target_text":"","x":0,"y":0,"text":"","continue_loop":true}
+{"reply":"short Hinglish status (max 8 words)","action":"tap|input|scroll_down|scroll_up|swipe_left|swipe_right|long_press|take_screenshot|back|home|done","target_id":"","target_text":"","x":0,"y":0,"text":"","continue_loop":true}
 Rules:
 - Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
 - Same failed button ko dobara tap mat karo; agar stuck_warning ho toh scroll, back, ya dusra element try karo.
@@ -1587,6 +1785,13 @@ async function runScheduled(env) {
       if (projLines) brief += `\n\n📌 **Active Projects:**\n${projLines}`;
       if (routines.length) {
         brief += `\n\n🔁 **Routines:**\n${routines.map((rt) => `• ${rt.time_ist} — ${rt.text}`).join("\n")}`;
+      }
+      try {
+        const newsText = await TOOLS.live_news_india.execute({}, env, "telegram");
+        const top3 = String(newsText).split("\n").slice(1, 4).join("\n");
+        if (top3) brief += `\n\n📰 **Top India News:**\n${top3}`;
+      } catch {
+        // non-blocking
       }
       await sendTelegram(env, targetChatId, brief, true);
       await env.MITRA_KV.put(dayKey, "1", { expirationTtl: 86400 });
