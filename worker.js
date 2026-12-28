@@ -845,6 +845,71 @@ export default {
         });
       }
 
+      if (path === "/crash-report" && request.method === "POST") {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonRes({ ok: false, error: "Invalid JSON" }, 400);
+        }
+        const scrub = (val) =>
+          String(val || "")
+            .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]")
+            .replace(/gsk_[0-9A-Za-z_-]{15,}/g, "[REDACTED_KEY]")
+            .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+            .replace(/ghp_\S+/g, "[REDACTED_GH]")
+            .replace(/github_pat_\S+/g, "[REDACTED_GH]");
+        const record = {
+          id: "crash_" + Date.now(),
+          time_ist: getIstNowString(),
+          app_version: scrub(body.app_version).slice(0, 40),
+          version_code: Number(body.version_code) || 0,
+          android_sdk: Number(body.android_sdk) || 0,
+          android_release: scrub(body.android_release).slice(0, 20),
+          device: scrub(body.device).slice(0, 120),
+          thread: scrub(body.thread).slice(0, 80),
+          source: scrub(body.source).slice(0, 100),
+          summary: scrub(body.summary).slice(0, 500),
+          stack_trace: scrub(body.stack_trace).slice(0, 3500),
+        };
+        if (env.MITRA_KV) {
+          await kvPutJson(env, "last_crash_report", record);
+          const history = await kvGetJson(env, "crash_history", []);
+          const next = [...(Array.isArray(history) ? history : []), record].slice(-10);
+          await kvPutJson(env, "crash_history", next);
+        }
+        const targetChatId =
+          env.ALLOWED_TELEGRAM_ID ||
+          (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+        if (targetChatId) {
+          const tracePreview = record.stack_trace.slice(0, 1500);
+          const alertText =
+            `🚨 Lax AI Crash Report (${record.id})\n` +
+            `Version: ${record.app_version} (Build ${record.version_code})\n` +
+            `Device: ${record.device} | Android ${record.android_release} (SDK ${record.android_sdk})\n` +
+            `Source: ${record.source} | Thread: ${record.thread}\n` +
+            `Time (IST): ${record.time_ist}\n\n` +
+            `Error: ${record.summary}\n\n` +
+            `Stack Trace:\n${tracePreview}`;
+          await sendTelegram(env, targetChatId, alertText, false);
+        }
+        return jsonRes({ ok: true, id: record.id, alerted: Boolean(targetChatId) });
+      }
+
+      if (path === "/crash-report" && request.method === "GET") {
+        if (!(await isAuthorizedLaxAsync(request, env))) {
+          return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+        }
+        return jsonRes({
+          ok: true,
+          latest: await kvGetJson(env, "last_crash_report", null),
+          history: await kvGetJson(env, "crash_history", []),
+        });
+      }
+
       if (path === "/models-check" && request.method === "GET") {
         if (!(await isAuthorizedLaxAsync(request, env))) {
           return jsonRes({ ok: false, error: "Unauthorized" }, 401);
@@ -1224,6 +1289,37 @@ async function handleTelegramUpdate(env, ctx, message) {
         chatId,
         "Chat history saaf kar di! (Saved Facts, Reminders, Routines, Goals, Watchers aur Notes safe hain.)"
       );
+      return;
+    }
+
+    if (lowerText === "/crashes" || lowerText === "/crash") {
+      const latest = await kvGetJson(env, "last_crash_report", null);
+      const history = await kvGetJson(env, "crash_history", []);
+      if (!latest) {
+        await sendTelegram(env, chatId, "Abhi tak koi crash report nahi aayi hai.");
+        return;
+      }
+      const msg =
+        `🚨 Latest Lax AI Crash (${Array.isArray(history) ? history.length : 1} saved)\n` +
+        `ID: ${latest.id}\n` +
+        `Version: ${latest.app_version} (Build ${latest.version_code})\n` +
+        `Device: ${latest.device} | Android ${latest.android_release} (SDK ${latest.android_sdk})\n` +
+        `Source: ${latest.source} | Thread: ${latest.thread}\n` +
+        `Time (IST): ${latest.time_ist}\n\n` +
+        `Error: ${latest.summary}\n\n` +
+        `Stack:\n${String(latest.stack_trace || "").slice(0, 1500)}`;
+      await sendTelegram(env, chatId, msg, false);
+      return;
+    }
+
+    if (lowerText === "/clearcrashes") {
+      if (env.MITRA_KV) {
+        await Promise.all([
+          env.MITRA_KV.delete("last_crash_report"),
+          env.MITRA_KV.delete("crash_history"),
+        ]);
+      }
+      await sendTelegram(env, chatId, "Crash reports clear kar diye hain.");
       return;
     }
 
