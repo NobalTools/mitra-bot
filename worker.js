@@ -666,13 +666,13 @@ const TOOLS = {
   },
 
   live_news_india: {
-    description: "Fetch top 5 live India breaking news headlines (or by topic: tech, business, cricket, finance, bollywood).",
-    parameters: { topic: "optional topic keyword (leave empty for top India news)" },
+    description: "Fetch top 4 live India breaking news headlines in Hindi (or by topic: tech, business, cricket, finance, bollywood).",
+    parameters: { topic: "optional topic keyword (leave empty for top India Hindi news)" },
     async execute(params) {
       const topic = String(params.topic || "").trim();
       const rssUrl = topic
-        ? `https://news.google.com/rss/search?q=${encodeURIComponent(topic)}&hl=en-IN&gl=IN&ceid=IN:en`
-        : "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en";
+        ? `https://news.google.com/rss/search?q=${encodeURIComponent(topic)}&hl=hi&gl=IN&ceid=IN:hi`
+        : "https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi";
       try {
         const res = await fetch(rssUrl, {
           headers: { "User-Agent": "Mozilla/5.0 (Mitra-Worker)" },
@@ -683,21 +683,22 @@ const TOOLS = {
         const items = [];
         const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
         let m;
-        while ((m = itemRegex.exec(xml)) !== null && items.length < 5) {
+        while ((m = itemRegex.exec(xml)) !== null && items.length < 4) {
           const titleM = m[1].match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
           if (!titleM) continue;
           const clean = titleM[1]
             .replace(/&amp;/g, "&")
             .replace(/&quot;/g, '"')
-            .replace(/&#39;/g, "'")
+            .replace(/&#39;|&apos;|&#x27;/g, "'")
             .replace(/&lt;/g, "<")
             .replace(/&gt;/g, ">")
+            .replace(/\s+-\s+[^-]{2,50}$/, "")
             .replace(/\s+/g, " ")
             .trim();
           if (clean) items.push(clean);
         }
-        if (!items.length) return "Abhi koi matching news headline nahi mili.";
-        const header = topic ? `Top ${topic} News:` : "Aaj ki Top India Headlines:";
+        if (!items.length) return "अभी कोई मैचिंग न्यूज़ हेडलाइन नहीं मिली।";
+        const header = topic ? `${topic} की ताज़ा खबरें:` : "आज की ताज़ा खबरें:";
         return `${header}\n` + items.map((t, i) => `${i + 1}. ${t}`).join("\n");
       } catch (err) {
         return `News fetch error: ${String(err?.message || err)}`;
@@ -806,6 +807,181 @@ const TOOLS = {
       };
       const sys = instructions[mode] || instructions.english_pro;
       return callSmartLlm(env, "groq", sys + " Return only the final text, no extra chatter.", text.slice(0, 3000), false);
+    },
+  },
+
+  save_workflow: {
+    description: "Save a reusable multi-step autonomous workflow/macro (name, goal/instructions, optional app package or url).",
+    parameters: { name: "short workflow name", goal: "exact steps/goal to execute", url: "optional public https url", package_name: "optional android package name" },
+    async execute(params, env) {
+      const name = String(params.name || "").trim().toLowerCase().replace(/[^a-z0-9\s_-]/g, "").replace(/\s+/g, "_").slice(0, 40);
+      const goal = String(params.goal || "").trim().slice(0, 600);
+      const url = String(params.url || "").trim();
+      const pkg = String(params.package_name || "").trim();
+      if (!name || !goal) return "Workflow save karne ke liye name aur goal dono dein.";
+      if (url && !isSafePublicUrl(url)) return "Sirf valid public http/https URL save ho sakta hai.";
+      const workflows = await kvGetJson(env, "workflows", {});
+      workflows[name] = { name, goal, url, package_name: pkg, ts: Date.now() };
+      const keys = Object.keys(workflows);
+      if (keys.length > 30) {
+        keys.sort((a, b) => (workflows[a].ts || 0) - (workflows[b].ts || 0));
+        delete workflows[keys[0]];
+      }
+      await kvPutJson(env, "workflows", workflows);
+      return `Workflow "${name}" save ho gaya. Kabhi bhi "${name} chalao" bol kar run kar sakte ho.`;
+    },
+  },
+
+  list_workflows: {
+    description: "List all saved autonomous workflows/macros.",
+    parameters: {},
+    async execute(_params, env) {
+      const workflows = await kvGetJson(env, "workflows", {});
+      const list = Object.values(workflows);
+      if (!list.length) return "Abhi koi workflow save nahi hai. Bolo: 'subah brief workflow save karo'.";
+      return "Saved Workflows:\n" + list.map((w, i) => `${i + 1}. ${w.name}: ${w.goal}`).join("\n");
+    },
+  },
+
+  delete_workflow: {
+    description: "Delete a saved autonomous workflow by name.",
+    parameters: { name: "workflow name to delete" },
+    async execute(params, env) {
+      const name = String(params.name || "").trim().toLowerCase().replace(/\s+/g, "_");
+      const workflows = await kvGetJson(env, "workflows", {});
+      const key = Object.keys(workflows).find((k) => k === name || k.includes(name));
+      if (!key) return `"${name}" naam ka workflow nahi mila.`;
+      delete workflows[key];
+      await kvPutJson(env, "workflows", workflows);
+      return `Workflow "${key}" delete kar diya.`;
+    },
+  },
+
+  run_workflow: {
+    description: "Run a saved autonomous workflow/macro by name.",
+    parameters: { name: "workflow name to run" },
+    async execute(params, env, channel) {
+      const raw = String(params.name || "").trim().toLowerCase().replace(/\s+/g, "_");
+      const workflows = await kvGetJson(env, "workflows", {});
+      const key = Object.keys(workflows).find((k) => k === raw || k.includes(raw) || raw.includes(k));
+      if (!key) return `"${raw}" naam ka workflow nahi mila. 'list workflows' bolkar check karo.`;
+      const wf = workflows[key];
+      if (channel === "lax" && wf.url && isSafePublicUrl(wf.url)) {
+        return { reply: `${wf.name} chala raha hoon.`, action: "open_url_and_act", url: wf.url, target_text: wf.goal, continue_loop: true };
+      }
+      if (channel === "lax" && wf.package_name) {
+        return { reply: `${wf.name} chala raha hoon.`, action: "open_app_and_act", package_name: wf.package_name, target_text: wf.name, text: wf.goal, continue_loop: true };
+      }
+      const sys = "Tum Mitra autonomous executor ho. Diye gaye workflow goal ko crisp, helpful Hindi/Hinglish points mein execute/guide karo.";
+      return callSmartLlm(env, "gemini", sys, `Workflow: ${wf.name}\nGoal: ${wf.goal}`, false, true);
+    },
+  },
+
+  deep_research: {
+    description: "Perform live multi-source web research using DuckDuckGo HTML Lite, Hindi Google News RSS, optional Jina Reader, and Gemini synthesis.",
+    parameters: { query: "research question or topic", read_top_url: "optional true/false to fetch top page via Jina" },
+    async execute(params, env) {
+      const query = String(params.query || "").trim();
+      if (!query) return "Research karne ke liye topic ya sawaal dein.";
+      const snippets = [];
+      let topUrl = "";
+
+      // 1) DuckDuckGo HTML Lite
+      try {
+        const ddg = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+          headers: { "User-Agent": "Mozilla/5.0 (compatible; MitraResearch/1.0)" },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (ddg.ok) {
+          const html = await ddg.text();
+          const linkRe = /class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+          let lm;
+          while ((lm = linkRe.exec(html)) !== null && snippets.length < 4) {
+            let href = lm[1].replace(/&amp;/g, "&");
+            const uddgM = href.match(/uddg=([^&]+)/);
+            if (uddgM) href = decodeURIComponent(uddgM[1]);
+            const title = lm[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+            if (!topUrl && isSafePublicUrl(href)) topUrl = href;
+            if (title) snippets.push(`Web: ${title} (${href})`);
+          }
+          const snipRe = /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+          let sm;
+          let si = 0;
+          while ((sm = snipRe.exec(html)) !== null && si < 4) {
+            const st = sm[1].replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+            if (st) snippets.push(`Snippet: ${st}`);
+            si++;
+          }
+        }
+      } catch {
+        // continue with news RSS
+      }
+
+      // 2) Google News Hindi RSS
+      try {
+        const rss = await fetch(`https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=hi&gl=IN&ceid=IN:hi`, {
+          headers: { "User-Agent": "Mozilla/5.0 (Mitra-Worker)" },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (rss.ok) {
+          const xml = await rss.text();
+          const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+          let im;
+          let ni = 0;
+          while ((im = itemRe.exec(xml)) !== null && ni < 3) {
+            const tm = im[1].match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+            if (tm) {
+              const t = tm[1].replace(/&amp;/g, "&").replace(/\s+-\s+[^-]{2,40}$/, "").trim();
+              if (t) snippets.push(`News(HI): ${t}`);
+              ni++;
+            }
+          }
+        }
+      } catch {
+        // continue
+      }
+
+      // 3) Optional SSRF-safe Jina Reader on top result
+      let pageBody = "";
+      if (params.read_top_url !== false && topUrl && isSafePublicUrl(topUrl)) {
+        try {
+          const jr = await fetch(`https://r.jina.ai/${encodeURIComponent(topUrl)}`, {
+            headers: { "User-Agent": "Mitra-Worker" },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (jr.ok) pageBody = (await jr.text()).slice(0, 4000);
+        } catch {
+          pageBody = "";
+        }
+      }
+
+      if (!snippets.length && !pageBody) {
+        return callSmartLlm(
+          env,
+          "gemini",
+          "Tum Mitra ho. Short, natural Indian Hindi/Hinglish mein accurate summary do (max 4 bullets).",
+          `Research query: ${query}`,
+          false,
+          true
+        );
+      }
+
+      const sys = "Tum Mitra Deep Research Engine ho. Sirf diye gaye live snippets/page content ke basis par 3-5 crisp, practical Indian Hindi/Hinglish bullet points do (no markdown tables, no fake numbers).";
+      const prompt = `Query: ${query}\n\nSources:\n${snippets.join("\n")}\n${pageBody ? "\nTop Page Extract:\n" + pageBody : ""}`;
+      return callSmartLlm(env, "gemini", sys, prompt, false, false);
+    },
+  },
+
+  send_to_telegram: {
+    description: "Send a note, link, research summary, or message directly to the owner's Telegram chat.",
+    parameters: { text: "content to send to Telegram" },
+    async execute(params, env) {
+      const content = String(params.text || "").trim().slice(0, 3500);
+      if (!content) return "Telegram par bhejne ke liye text khali hai.";
+      const chatId = env.ALLOWED_TELEGRAM_ID || (env.MITRA_KV ? await env.MITRA_KV.get("owner_chat_id") : "");
+      if (!chatId) return "Telegram chat ID configure nahi hai.";
+      const ok = await sendTelegram(env, chatId, `📩 **Lax se Message:**\n${content}`, true);
+      return ok ? "Telegram par bhej diya." : "Telegram send fail hua.";
     },
   },
 };
@@ -1023,16 +1199,20 @@ export default {
         }
         const message = String(body.message || "").trim();
         const uiTree = Array.isArray(body.ui_tree) ? body.ui_tree : [];
+        const screenImageB64 = typeof body.screen_image_b64 === "string" ? body.screen_image_b64 : "";
 
         if (!message) {
           return jsonRes({ ok: false, reply: "Command khali tha." }, 400);
         }
 
-        if (uiTree.length > 0) {
+        if (uiTree.length > 0 || screenImageB64.length > 100) {
           const step = await planUiStep(env, message, uiTree, body.step || 1, {
             pkg: String(body.pkg || ""),
-            history: Array.isArray(body.history) ? body.history.slice(-6) : [],
+            history: Array.isArray(body.history) ? body.history.slice(-8) : [],
             stuckWarning: String(body.stuck_warning || ""),
+            screenImageB64,
+            screenChanged: body.screen_changed !== false,
+            subgoal: String(body.subgoal || ""),
           });
           return jsonRes({ ok: true, route: "ui_step", ...step });
         }
@@ -1114,9 +1294,26 @@ async function tryInstantFastPath(env, userText, channel) {
     return { route: "fast_path", reply: await TOOLS.get_latest_apk.execute({}, env, channel), action: "none" };
   }
 
-  // Zero-LLM Live News fast-path
-  if (/^(aaj ki news|top news|breaking news|india news|latest news|news batao|khabar batao)$/i.test(low)) {
+  // Zero-LLM Live News fast-path (Hindi/Hinglish)
+  if (/^(aaj ki news|top news|breaking news|india news|latest news|news batao|khabar batao|आज की न्यूज़|ताज़ा खबरें|ताजा खबरें)$/i.test(low)) {
     return { route: "fast_path", reply: await TOOLS.live_news_india.execute({}, env, channel), action: "none" };
+  }
+
+  // Zero-LLM workflow runner shortcut: "<name> chalao" / "run <name>"
+  const wfMatch = low.match(/^(?:run\s+([a-z0-9_\s]{2,30})|([a-z0-9_\s]{2,30})\s+chalao)$/i);
+  if (wfMatch) {
+    const wfName = String(wfMatch[1] || wfMatch[2] || "").replace(/\b(workflow|macro|ko|please)\b/gi, "").trim();
+    if (wfName) {
+      const workflows = await kvGetJson(env, "workflows", {});
+      const rawKey = wfName.toLowerCase().replace(/\s+/g, "_");
+      const matched = Object.keys(workflows).find((k) => k === rawKey || k.includes(rawKey));
+      if (matched) {
+        const out = await TOOLS.run_workflow.execute({ name: matched }, env, channel);
+        return typeof out === "object"
+          ? { route: "fast_path", ...out }
+          : { route: "fast_path", reply: String(out), action: "none" };
+      }
+    }
   }
 
   // Zero-LLM Live Weather fast-path
@@ -1511,7 +1708,7 @@ async function processCommand(env, ctx, userText, channel) {
       userText
     );
 
-  const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, short, warm Hinglish reply do (no markdown tables, TTS-friendly). Channel lax par reply hamesha ultra-short rakho (1-2 chhote Hinglish sentences, max 25 words) taaki voice turant bole.
+  const routerSystem = `Tum "Mitra" (aur phone par "Lax AI") ho. Natural, warm Indian Hindi/Hinglish mein short reply do (no markdown tables, TTS-friendly, ZERO American phrasing). Channel lax par reply hamesha ultra-short rakho (1-2 chhote sentences, max 25 words) taaki voice turant bole.
 
 Tools (route="tool_call"):
 ${toolDocs}
@@ -1525,19 +1722,19 @@ Phone Actions (route="device_action", sirf phone/lax par):
 - open_url_and_act (url = legit https URL, target_text = goal to do after opening page)
 - open_app_and_act (package_name optional, target_text = app name, text = goal after opening app)
 - read_screen (target_text = goal on current screen)
-- back / home / recents / scroll_down / scroll_up / swipe_left / swipe_right / take_screenshot
+- back / home / recents / open_notifications / scroll_down / scroll_up / swipe_left / swipe_right / take_screenshot
 
 Safety Rules:
 - Piracy/illegal movie download sites ya CAPTCHA bypass kabhi mat open/assist karo. Movie/show ke liye official apps (YouTube, JioHotstar, Netflix, Prime Video, MX Player) ya Google Search use karo.
 - Payments/UPI, delete, login, ya final send se pehle hamesha ruk kar user confirmation lo.
 
 STRICT JSON only:
-{"route":"chat_fast|chat_deep|tool_call|device_action","reply":"short Hinglish reply","tool_name":"","params":{},"action":"none","package_name":"","target_text":"","text":"","url":""}
+{"route":"chat_fast|chat_deep|tool_call|device_action","reply":"short Hindi/Hinglish reply","tool_name":"","params":{},"action":"none","package_name":"","target_text":"","text":"","url":""}
 Routing:
 - Quick chat -> chat_fast
 - Coding, detailed plan, live price/review/reel/ideas/OTT -> chat_deep
-- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk/gst_margin_calc/recall_all/draft_whatsapp_link/live_weather/live_news_india/currency_converter/youtube_video_summary/smart_translate_polish -> tool_call
-- Open app/website/scroll/screen automation -> device_action`;
+- Reminder/routine/note/goal/watcher/web_reader/github/knowledge/photopea/apk/gst_margin_calc/recall_all/draft_whatsapp_link/live_weather/live_news_india/currency_converter/youtube_video_summary/smart_translate_polish/save_workflow/list_workflows/delete_workflow/run_workflow/deep_research/send_to_telegram -> tool_call
+- Open app/website/scroll/notifications/screen automation -> device_action`;
 
   const recentText = history
     .slice(-MAX_HISTORY)
@@ -1568,7 +1765,7 @@ Routing:
     const fullSkillInstructions = matchedSkills
       .map(([n, s]) => `- [${n}] (${s.trigger}): ${String(s.prompt).slice(0, 400)}`)
       .join("\n");
-    const deepSys = `Tum Mitra/Lax ho. Clear, accurate, grounded Hinglish mein concise points mein jawab do. No markdown tables or ### headings.${fullSkillInstructions ? "\nActive Prompt Skills:\n" + fullSkillInstructions : ""}`;
+    const deepSys = `Tum Mitra/Lax ho. Warm, clear, accurate Indian Hindi/Hinglish mein concise points mein jawab do. No markdown tables or ### headings.${fullSkillInstructions ? "\nActive Prompt Skills:\n" + fullSkillInstructions : ""}`;
     output.route = "chat_deep";
     output.reply = await callSmartLlm(env, "gemini", deepSys, routerPrompt, false, needsLiveSearch);
   } else if (parsed.route === "tool_call" && parsed.tool_name && TOOLS[parsed.tool_name]) {
@@ -1577,6 +1774,10 @@ Routing:
       output.reply = toolOut.reply || "Done.";
       output.action = toolOut.action || "none";
       output.url = toolOut.url || "";
+      output.package_name = toolOut.package_name || output.package_name;
+      output.target_text = toolOut.target_text || output.target_text;
+      output.text = toolOut.text || output.text;
+      output.continue_loop = Boolean(toolOut.continue_loop);
     } else {
       output.reply = String(toolOut);
     }
@@ -1631,41 +1832,70 @@ Routing:
   return output;
 }
 
-// -------------------- APPAGENT-LITE UI TREE PLANNER --------------------
+// -------------------- 4-PHASE HYBRID VISION + ACCESSIBILITY MOBILE-AGENT --------------------
 async function planUiStep(env, goal, uiTree, stepNum, meta = {}) {
-  const nodes = uiTree.slice(0, 45);
+  const nodes = Array.isArray(uiTree) ? uiTree.slice(0, 60) : [];
   // Deterministic sensitive-screen safety stop before calling LLM
   const joinedText = nodes.map((n) => `${n.text || ""} ${n.desc || ""} ${n.t || ""}`).join(" ").toLowerCase();
-  if (/(enter upi pin|upi pin|enter otp|verify you are human|recaptcha|hcaptcha|security check|enter cvv)/i.test(joinedText)) {
+  if (/(enter upi pin|upi pin|enter otp|verify you are human|recaptcha|hcaptcha|security check|enter cvv|enter password|confirm payment)/i.test(joinedText)) {
     return {
-      reply: "Sensitive screen (PIN/OTP/CAPTCHA) dikh rahi hai — aap khud complete karein.",
+      reply: "Sensitive screen (PIN/OTP/CAPTCHA/Payment) dikh rahi hai — aap khud complete karein.",
       action: "done",
       target_id: "",
       target_text: "",
       x: 0,
       y: 0,
+      coord_mode: "px",
       text: "",
+      url: "",
+      package_name: "",
+      subgoal: "",
       continue_loop: false,
     };
   }
 
+  const hasImage = Boolean(meta.screenImageB64 && meta.screenImageB64.length > 100 && env.GEMINI_API_KEY);
+  const useVision = hasImage && (nodes.length < 5 || meta.screenChanged === false || Boolean(meta.stuckWarning));
   const compactTree = JSON.stringify(nodes);
-  const sys = `Tum Android Accessibility Automation planner ho. Screenshot ke bina sirf clickable/editable UI nodes se next single best step decide karo.
-Available actions: tap | input | scroll_down | scroll_up | swipe_left | swipe_right | long_press | take_screenshot | back | home | done
+  const coordRule = useVision
+    ? `- Screenshot attached hai. Tap/long_press ke liye normalized 0..1000 coordinates (x, y) do aur coord_mode="norm1000" rakho.`
+    : `- Node ke cx, cy ko x, y mein daalo aur coord_mode="px" rakho jab action="tap" ya "long_press" ho.`;
+
+  const sys = `Tum Lax 4-Phase Autonomous Mobile-Agent ho (Manager -> Executor -> Reflector).
+Available actions: tap | input | input_and_enter | long_press | scroll_down | scroll_up | swipe_left | swipe_right | open_app | open_url | back | home | open_notifications | take_screenshot | wait | done
 Return STRICT JSON only:
-{"reply":"short Hinglish status (max 8 words)","action":"tap|input|scroll_down|scroll_up|swipe_left|swipe_right|long_press|take_screenshot|back|home|done","target_id":"","target_text":"","x":0,"y":0,"text":"","continue_loop":true}
+{"reply":"short Hinglish status (max 8 words)","subgoal":"current sub-goal","action":"tap|input|input_and_enter|long_press|scroll_down|scroll_up|swipe_left|swipe_right|open_app|open_url|back|home|open_notifications|take_screenshot|wait|done","target_id":"","target_text":"","package_name":"","url":"","x":0,"y":0,"coord_mode":"${useVision ? "norm1000" : "px"}","text":"","continue_loop":true}
 Rules:
-- Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
-- Same failed button ko dobara tap mat karo; agar stuck_warning ho toh scroll, back, ya dusra element try karo.
-- Node ke cx, cy ko x, y mein daalo jab action="tap" ho.`;
+- Search box mein type karke submit karna ho toh "input_and_enter" use karo.
+- Notifications/OTP check karna ho (sirf non-sensitive title dekhne ke liye) ya drawer kholna ho toh "open_notifications" use karo.
+- Page/app load ho raha ho toh "wait" use karo.
+- Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, password, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
+- Agar screen_changed=false ho ya stuck_warning ho toh same button dobara mat dabao — scroll, back, ya dusra element try karo.
+${coordRule}`;
 
   const histBlock = Array.isArray(meta.history) && meta.history.length
     ? `\nRecent steps:\n${meta.history.join("\n")}`
     : "";
   const warnBlock = meta.stuckWarning ? `\nWARNING: ${meta.stuckWarning}` : "";
   const pkgBlock = meta.pkg ? `\nApp: ${meta.pkg}` : "";
-  const prompt = `Goal: ${goal}\nStep: ${stepNum}/8${pkgBlock}${histBlock}${warnBlock}\nNodes: ${compactTree}`;
-  const raw = await callSmartLlm(env, "groq", sys, prompt, true);
+  const subBlock = meta.subgoal ? `\nPrevious subgoal: ${meta.subgoal}` : "";
+  const changedBlock = `\nscreen_changed: ${meta.screenChanged === false ? "false" : "true"}`;
+  const prompt = `Goal: ${goal}\nStep: ${stepNum}/15${pkgBlock}${subBlock}${changedBlock}${histBlock}${warnBlock}\nNodes (${nodes.length}): ${compactTree}`;
+
+  let raw = "";
+  if (useVision) {
+    try {
+      raw = await callGemini(env, sys, prompt, true, false, {
+        mime_type: "image/jpeg",
+        data: meta.screenImageB64,
+      });
+    } catch {
+      raw = await callSmartLlm(env, "groq", sys, prompt, true);
+    }
+  } else {
+    raw = await callSmartLlm(env, "groq", sys, prompt, true);
+  }
+
   const parsed = extractJson(raw);
   if (!parsed) {
     return {
@@ -1673,20 +1903,29 @@ Rules:
       action: "done",
       target_id: "",
       target_text: "",
+      package_name: "",
+      url: "",
       x: 0,
       y: 0,
+      coord_mode: "px",
       text: "",
+      subgoal: "",
       continue_loop: false,
     };
   }
+  const safeUrl = parsed.action === "open_url" && parsed.url && isSafePublicUrl(parsed.url) ? String(parsed.url) : "";
   return {
     reply: parsed.reply || "Step kar raha hoon.",
     action: parsed.action || "done",
     target_id: parsed.target_id || "",
     target_text: parsed.target_text || "",
+    package_name: parsed.package_name || "",
+    url: safeUrl,
     x: Number(parsed.x || 0),
     y: Number(parsed.y || 0),
+    coord_mode: parsed.coord_mode === "norm1000" ? "norm1000" : (useVision ? "norm1000" : "px"),
     text: parsed.text || "",
+    subgoal: String(parsed.subgoal || "").slice(0, 80),
     continue_loop: Boolean(parsed.continue_loop && parsed.action !== "done"),
   };
 }
@@ -2058,7 +2297,7 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
     textHash ^= speechText.charCodeAt(i);
     textHash = Math.imul(textHash, 16777619);
   }
-  const cacheKey = `https://tts-cache.mitra.internal/${encodeURIComponent(voiceName)}/${(textHash >>> 0).toString(16)}_${speechText.length}`;
+  const cacheKey = `https://tts-cache-v2.mitra.internal/${encodeURIComponent(voiceName)}/${(textHash >>> 0).toString(16)}_${speechText.length}`;
   try {
     const cached = await caches.default.match(cacheKey);
     if (cached) {
@@ -2068,6 +2307,8 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
   } catch {
     // ignore cache read errors
   }
+
+  const styledText = `Read aloud warmly in a natural, conversational urban Indian Hindi/Hinglish voice (authentic Indian pronunciation, clear Hindi diction, zero American accent): ${speechText}`;
 
   const models = [
     { id: "gemini-3.8-flash-lite-tts", newSchema: false },
@@ -2090,13 +2331,13 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
             "x-goog-api-key": env.GEMINI_API_KEY,
           },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: speechText }] }],
+            contents: [{ parts: [{ text: styledText }] }],
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: { voiceConfig },
             },
           }),
-          signal: AbortSignal.timeout(9000),
+          signal: AbortSignal.timeout(11000),
         }
       );
       if (!res.ok) continue;
