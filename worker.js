@@ -1213,6 +1213,10 @@ export default {
             screenImageB64,
             screenChanged: body.screen_changed !== false,
             subgoal: String(body.subgoal || ""),
+            lastActionOk: body.last_action_ok !== false,
+            agentNotes: Array.isArray(body.agent_notes) ? body.agent_notes.slice(-6) : [],
+            screenW: Number(body.screen_w || 0),
+            screenH: Number(body.screen_h || 0),
           });
           return jsonRes({ ok: true, route: "ui_step", ...step });
         }
@@ -1850,37 +1854,43 @@ async function planUiStep(env, goal, uiTree, stepNum, meta = {}) {
       url: "",
       package_name: "",
       subgoal: "",
+      note: "",
+      speak: true,
       continue_loop: false,
     };
   }
 
   const hasImage = Boolean(meta.screenImageB64 && meta.screenImageB64.length > 100 && env.GEMINI_API_KEY);
-  const useVision = hasImage && (nodes.length < 5 || meta.screenChanged === false || Boolean(meta.stuckWarning));
+  const useVision = hasImage && (nodes.length < 5 || meta.screenChanged === false || meta.lastActionOk === false || Boolean(meta.stuckWarning));
   const compactTree = JSON.stringify(nodes);
   const coordRule = useVision
     ? `- Screenshot attached hai. Tap/long_press ke liye normalized 0..1000 coordinates (x, y) do aur coord_mode="norm1000" rakho.`
     : `- Node ke cx, cy ko x, y mein daalo aur coord_mode="px" rakho jab action="tap" ya "long_press" ho.`;
 
-  const sys = `Tum Lax 4-Phase Autonomous Mobile-Agent ho (Manager -> Executor -> Reflector).
+  const sys = `Tum Lax 4-Phase Autonomous Mobile-Agent ho (Manager -> Executor -> Reflector -> Notetaker).
 Available actions: tap | input | input_and_enter | long_press | scroll_down | scroll_up | swipe_left | swipe_right | open_app | open_url | back | home | open_notifications | take_screenshot | wait | done
 Return STRICT JSON only:
-{"reply":"short Hinglish status (max 8 words)","subgoal":"current sub-goal","action":"tap|input|input_and_enter|long_press|scroll_down|scroll_up|swipe_left|swipe_right|open_app|open_url|back|home|open_notifications|take_screenshot|wait|done","target_id":"","target_text":"","package_name":"","url":"","x":0,"y":0,"coord_mode":"${useVision ? "norm1000" : "px"}","text":"","continue_loop":true}
+{"reply":"short Hindi/Hinglish status (max 12 words; jab action=done ho toh poora final answer do)","subgoal":"current sub-goal","note":"optional 1-line fact/price/result seen on screen to remember across steps","action":"tap|input|input_and_enter|long_press|scroll_down|scroll_up|swipe_left|swipe_right|open_app|open_url|back|home|open_notifications|take_screenshot|wait|done","target_id":"","target_text":"","package_name":"","url":"","x":0,"y":0,"coord_mode":"${useVision ? "norm1000" : "px"}","text":"","continue_loop":true}
 Rules:
 - Search box mein type karke submit karna ho toh "input_and_enter" use karo.
-- Notifications/OTP check karna ho (sirf non-sensitive title dekhne ke liye) ya drawer kholna ho toh "open_notifications" use karo.
+- Agar screen par koi important price, rating, title ya result dikhe jo goal ke liye useful hai, usse "note" field mein likho.
 - Page/app load ho raha ho toh "wait" use karo.
-- Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, password, final send) toh action="done", continue_loop=false rakho aur reply mein user ko saaf batado.
-- Agar screen_changed=false ho ya stuck_warning ho toh same button dobara mat dabao — scroll, back, ya dusra element try karo.
+- Goal achieve ho jaye, login/CAPTCHA aaye, piracy/illegal download gate ho, ya confirmation zaroori ho (UPI/payment, delete, password, final send) toh action="done", continue_loop=false rakho aur reply mein accumulated notes + final answer saaf Hindi/Hinglish mein batado.
+- Agar screen_changed=false ya last_action_ok=false ya stuck_warning ho toh same button dobara mat dabao — scroll, back, ya dusra element try karo.
 ${coordRule}`;
 
   const histBlock = Array.isArray(meta.history) && meta.history.length
     ? `\nRecent steps:\n${meta.history.join("\n")}`
     : "";
+  const notesBlock = Array.isArray(meta.agentNotes) && meta.agentNotes.length
+    ? `\nCollected Notes:\n${meta.agentNotes.join("\n")}`
+    : "";
   const warnBlock = meta.stuckWarning ? `\nWARNING: ${meta.stuckWarning}` : "";
   const pkgBlock = meta.pkg ? `\nApp: ${meta.pkg}` : "";
+  const dimBlock = meta.screenW > 0 && meta.screenH > 0 ? ` (${meta.screenW}x${meta.screenH})` : "";
   const subBlock = meta.subgoal ? `\nPrevious subgoal: ${meta.subgoal}` : "";
-  const changedBlock = `\nscreen_changed: ${meta.screenChanged === false ? "false" : "true"}`;
-  const prompt = `Goal: ${goal}\nStep: ${stepNum}/15${pkgBlock}${subBlock}${changedBlock}${histBlock}${warnBlock}\nNodes (${nodes.length}): ${compactTree}`;
+  const reflectBlock = `\nscreen_changed: ${meta.screenChanged === false ? "false" : "true"} | last_action_ok: ${meta.lastActionOk === false ? "false" : "true"}`;
+  const prompt = `Goal: ${goal}\nStep: ${stepNum}/15${pkgBlock}${dimBlock}${subBlock}${reflectBlock}${notesBlock}${histBlock}${warnBlock}\nNodes (${nodes.length}): ${compactTree}`;
 
   let raw = "";
   if (useVision) {
@@ -1910,13 +1920,17 @@ ${coordRule}`;
       coord_mode: "px",
       text: "",
       subgoal: "",
+      note: "",
+      speak: true,
       continue_loop: false,
     };
   }
   const safeUrl = parsed.action === "open_url" && parsed.url && isSafePublicUrl(parsed.url) ? String(parsed.url) : "";
+  const action = parsed.action || "done";
+  const isDone = action === "done" || action === "none" || !parsed.continue_loop;
   return {
     reply: parsed.reply || "Step kar raha hoon.",
-    action: parsed.action || "done",
+    action,
     target_id: parsed.target_id || "",
     target_text: parsed.target_text || "",
     package_name: parsed.package_name || "",
@@ -1926,7 +1940,9 @@ ${coordRule}`;
     coord_mode: parsed.coord_mode === "norm1000" ? "norm1000" : (useVision ? "norm1000" : "px"),
     text: parsed.text || "",
     subgoal: String(parsed.subgoal || "").slice(0, 80),
-    continue_loop: Boolean(parsed.continue_loop && parsed.action !== "done"),
+    note: String(parsed.note || "").slice(0, 140),
+    speak: isDone,
+    continue_loop: Boolean(parsed.continue_loop && action !== "done"),
   };
 }
 
@@ -2297,7 +2313,7 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
     textHash ^= speechText.charCodeAt(i);
     textHash = Math.imul(textHash, 16777619);
   }
-  const cacheKey = `https://tts-cache-v2.mitra.internal/${encodeURIComponent(voiceName)}/${(textHash >>> 0).toString(16)}_${speechText.length}`;
+  const cacheKey = `https://tts-cache-v3.mitra.internal/${encodeURIComponent(voiceName)}/${(textHash >>> 0).toString(16)}_${speechText.length}`;
   try {
     const cached = await caches.default.match(cacheKey);
     if (cached) {
@@ -2308,13 +2324,14 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
     // ignore cache read errors
   }
 
-  const styledText = `Read aloud warmly in a natural, conversational urban Indian Hindi/Hinglish voice (authentic Indian pronunciation, clear Hindi diction, zero American accent): ${speechText}`;
-
+  // Send ONLY pure verbatim speechText — NEVER prepend prose instructions inside contents.parts.text
+  // (Gemini TTS reads/hallucinates prose directions). Lock Indian Hindi/Hinglish natively via speechConfig.languageCode.
   const models = [
-    { id: "gemini-3.8-flash-lite-tts", newSchema: false },
-    { id: "gemini-3.8-flash-lite-tts", newSchema: true },
-    { id: "gemini-3.8-flash-tts", newSchema: false },
-    { id: "gemini-2.5-flash-preview-tts", newSchema: false },
+    { id: "gemini-3.8-flash-lite-tts", newSchema: false, withLang: true },
+    { id: "gemini-3.8-flash-lite-tts", newSchema: true, withLang: true },
+    { id: "gemini-3.8-flash-tts", newSchema: false, withLang: true },
+    { id: "gemini-2.5-flash-preview-tts", newSchema: false, withLang: true },
+    { id: "gemini-2.5-flash-preview-tts", newSchema: false, withLang: false },
   ];
 
   for (const m of models) {
@@ -2322,6 +2339,9 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
       const voiceConfig = m.newSchema
         ? { voice: voiceName }
         : { prebuiltVoiceConfig: { voiceName } };
+      const speechConfig = m.withLang
+        ? { voiceConfig, languageCode: "hi-IN" }
+        : { voiceConfig };
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent`,
         {
@@ -2331,10 +2351,10 @@ async function synthesizeGeminiWav(env, rawText, voiceStyle = "") {
             "x-goog-api-key": env.GEMINI_API_KEY,
           },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: styledText }] }],
+            contents: [{ role: "user", parts: [{ text: speechText }] }],
             generationConfig: {
               responseModalities: ["AUDIO"],
-              speechConfig: { voiceConfig },
+              speechConfig,
             },
           }),
           signal: AbortSignal.timeout(11000),
@@ -2692,8 +2712,10 @@ function cleanTextForSpeech(text) {
     .replace(/```[\s\S]*?```/g, " Code screen par bhej diya hai. ")
     .replace(/https?:\/\/\S+/g, "")
     .replace(/<[^>]+>/g, "")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ")
     .replace(/[*_`#~•|─]/g, " ")
     .replace(/\n+/g, ". ")
+    .replace(/\.{2,}/g, ".")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 2500);
